@@ -1472,6 +1472,12 @@ const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu {
         this.addMenuItem(dynamicSection, i);
         this.emit('dynamic-section-changed', dynamicSection);
 
+        // dock settings
+        this._appendSeparator();
+        const settingsItem = this._appendMenuItem(__('Dock Settings'));
+        settingsItem.connect('activate', () =>
+            Docking.DockManager.extension.openPreferences());
+
         // quit menu
         this._appendSeparator();
         this._quitMenuItem = this._appendMenuItem(_('Quit'));

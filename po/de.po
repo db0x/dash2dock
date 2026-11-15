@@ -792,3 +792,6 @@ msgstr "Geschwindigkeit beim Abbauen"
 
 msgid "%s icons"
 msgstr "%s Icons"
+
+msgid "Dock Settings"
+msgstr "Dock-Einstellungen"

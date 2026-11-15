@@ -1960,6 +1960,9 @@ export class CategoryIcon {
 
 // ── Search Icon ───────────────────────────────────────────────────────────────
 
+// A text starting with this is a prompt for an application, not a search
+const SEARCH_PROMPT_PREFIX = '/c';
+
 // Width of the search panel and maximum height of its results, in logical
 // pixels
 const SEARCH_PANEL_WIDTH = 640;
@@ -2028,6 +2031,64 @@ function getTermsForSearchString(searchString) {
 class SearchPanel extends CategoryPanel {
     constructor(sourceActor, onClose) {
         super(sourceActor, null, onClose);
+    }
+
+    // The application taking prompts, if it is installed
+    _getPromptAppInfo() {
+        const id = Docking.DockManager.settings.searchPromptApp;
+        return id ? Shell.AppSystem.get_default().lookup_app(id)?.get_app_info() ?? null : null;
+    }
+
+    /**
+     * The prompt in the text of the entry: null unless the text starts with
+     * the prompt prefix, on its own or followed by a blank.
+     *
+     * @param {string} text - the text of the search entry
+     */
+    _getPrompt(text) {
+        if (!text.startsWith(SEARCH_PROMPT_PREFIX))
+            return null;
+        const rest = text.slice(SEARCH_PROMPT_PREFIX.length);
+        if (rest !== '' && !/^\s/.test(rest))
+            return null;
+        return this._getPromptAppInfo() ? rest.trim() : null;
+    }
+
+    // In prompt mode the icon of the entry is the icon of the application
+    // getting the prompt
+    _setPromptMode(promptMode) {
+        if (!!this._promptMode === promptMode)
+            return;
+        this._promptMode = promptMode;
+
+        const gicon = promptMode ? this._getPromptAppInfo()?.get_icon() ?? null : null;
+        this._entry.set_primary_icon(new St.Icon({
+            style_class: 'search-entry-icon',
+            ...gicon ? {gicon} : {icon_name: 'edit-find-symbolic'},
+        }));
+    }
+
+    // Launches the application with the prompt, as the dock would launch
+    // it: the command of its desktop file plus the prompt option
+    _launchPrompt(prompt) {
+        const appInfo = this._getPromptAppInfo();
+        if (!appInfo)
+            return;
+
+        try {
+            const [, argv] = GLib.shell_parse_argv(appInfo.get_commandline());
+            const args = argv.filter(arg => !/^%[a-zA-Z]$/.test(arg));
+            if (prompt)
+                args.push(`--prompt=${prompt}`);
+            // A % starts a field code in a command line
+            const commandline = args.map(arg =>
+                GLib.shell_quote(arg).replaceAll('%', '%%')).join(' ');
+            const launcher = Gio.AppInfo.create_from_commandline(commandline,
+                appInfo.get_name(), Gio.AppInfoCreateFlags.NONE);
+            launcher.launch([], global.create_app_launch_context(0, -1));
+        } catch (e) {
+            logError(e, `Failed to launch ${appInfo.get_id()} with a prompt`);
+        }
     }
 
     // Called by the parent constructor to fill the panel
@@ -2106,11 +2167,14 @@ class SearchPanel extends CategoryPanel {
     }
 
     _onTextChanged() {
-        const terms = getTermsForSearchString(this._entry.get_text());
+        const text = this._entry.get_text();
+        const promptMode = this._getPrompt(text) !== null;
+        const terms = promptMode ? [] : getTermsForSearchString(text);
         const searching = terms.length > 0;
 
+        this._setPromptMode(promptMode);
         this._results.setTerms(terms);
-        this._entry.set_secondary_icon(searching ? this._clearIcon : null);
+        this._entry.set_secondary_icon(text !== '' ? this._clearIcon : null);
 
         if (this._results.visible === searching)
             return;
@@ -2127,6 +2191,15 @@ class SearchPanel extends CategoryPanel {
                 this.close();
             else
                 this._entry.set_text('');
+            return Clutter.EVENT_STOP;
+        }
+
+        const prompt = this._getPrompt(this._entry.get_text());
+        if (prompt !== null) {
+            if (symbol !== Clutter.KEY_Return && symbol !== Clutter.KEY_KP_Enter)
+                return Clutter.EVENT_PROPAGATE;
+            this._launchPrompt(prompt);
+            this.close();
             return Clutter.EVENT_STOP;
         }
 
@@ -2195,11 +2268,20 @@ class SearchPanel extends CategoryPanel {
                 Math.min(y, workArea.y + workArea.height - height - gap));
         } else {
             // On a horizontal dock the panel starts at the icon and sits
-            // right on it, as it is drawn: magnified and moved by the wave
+            // right on it, as it is drawn: magnified and moved by the wave.
+            // An icon just created (as when the mode changes) has no place
+            // yet: the panel then stays at the one of the previous icon.
             const baseIcon = this._sourceActor.child?.icon;
             const icon = baseIcon?.icon ?? baseIcon ?? this._sourceActor;
-            const [iconX, iconY] = icon.get_transformed_position();
-            const [iconWidth, iconHeight] = icon.get_transformed_size();
+            const iconBox = [...icon.get_transformed_position(),
+                ...icon.get_transformed_size()];
+            if (icon.has_allocation() && iconBox.every(Number.isFinite) &&
+                iconBox[2] > 0 && iconBox[3] > 0)
+                this._iconBox = iconBox;
+            if (!this._iconBox)
+                return;
+            const [iconX, iconY, iconWidth, iconHeight] = this._iconBox;
+
             // As the last icon of the dock, it ends at the icon instead
             const rtl = this.actor.get_text_direction() === Clutter.TextDirection.RTL;
             const atEnd = Docking.DockManager.settings.searchPosition === 'end';

@@ -271,6 +271,11 @@
       <summary>Icon of the search icon</summary>
       <description>Name of the themed icon used for the search icon, falling back to the standard search icons if the theme has none</description>
     </key>
+    <key type="s" name="search-prompt-app">
+      <default>'vClaude.desktop'</default>
+      <summary>Application getting the prompts of the search panel</summary>
+      <description>Desktop file of the application launched with --prompt=TEXT when the text of the search panel starts with /c, instead of searching. Empty to disable it.</description>
+    </key>
     <key type="b" name="show-trash">
       <default>true</default>
       <summary>Show trash can</summary>
