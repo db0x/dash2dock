@@ -795,3 +795,18 @@ msgstr "%s Icons"
 
 msgid "Dock Settings"
 msgstr "Dock-Einstellungen"
+
+msgid "Haptic feedback on launch"
+msgstr "Haptisches Feedback beim Starten"
+
+msgid "Vibration of the mouse via logitune"
+msgstr "Vibration der Maus über logitune"
+
+msgid "Requires logitune, which is not installed"
+msgstr "Benötigt logitune, das nicht installiert ist"
+
+msgid "Haptic pattern"
+msgstr "Haptik-Muster"
+
+msgid "Play pattern"
+msgstr "Muster abspielen"

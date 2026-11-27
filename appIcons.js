@@ -785,6 +785,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
     // and slightly bounces before settling. The animation runs on a clone in
     // Main.uiGroup so it is not clipped by the dash scrollview.
     animateLaunch() {
+        // Category and search icons open a panel, they launch nothing
+        if (!this.app._categoryIconInstance && !this.app.isSearch)
+            Docking.DockManager.getDefault().playLaunchHaptic();
+
         if (this._launchBounceClone)
             return;
 

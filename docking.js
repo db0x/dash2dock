@@ -1869,6 +1869,10 @@ export class DockManager {
 
         this._iconTheme = new St.IconTheme();
 
+        // Logitech mouse tool: if installed, launches from the dock play a
+        // haptic feedback on the mouse
+        this._logitunePath = GLib.find_program_in_path('logitune');
+
         this._strutsManager = new StrutsManager();
         this._desktopIconsUsableArea = new DesktopIconsIntegration.DesktopIconsUsableAreaClass(extension);
         this._oldDash = Main.overview.isDummy ? null : Main.overview.dash;
@@ -1936,6 +1940,29 @@ export class DockManager {
 
     static getDefault() {
         return DockManager._singleton;
+    }
+
+    /**
+     * Plays a haptic feedback on the mouse via logitune, if installed and
+     * the current event comes from a mouse click.
+     */
+    playLaunchHaptic() {
+        if (!this._logitunePath || !this.settings.launchHaptic)
+            return;
+
+        const type = Clutter.get_current_event()?.type();
+        if (type !== Clutter.EventType.BUTTON_PRESS &&
+            type !== Clutter.EventType.BUTTON_RELEASE)
+            return;
+
+        try {
+            Gio.Subprocess.new([this._logitunePath, 'haptic',
+                `${this.settings.launchHapticPattern}`],
+                Gio.SubprocessFlags.STDOUT_SILENCE |
+                Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch (e) {
+            logError(e, 'Failed to run logitune');
+        }
     }
 
     static get allDocks() {

@@ -429,6 +429,60 @@ const DockSettings = GObject.registerClass({
         searchRow.get_parent().insert(row, searchRow.get_index() + 1);
     }
 
+    /**
+     * Haptic feedback on launch via logitune: a switch and the pattern,
+     * right below the magnification row. Insensitive without logitune.
+     */
+    _addLaunchHapticRows() {
+        const anchorRow = this._builder.get_object('magnification_listboxrow');
+        const logitune = GLib.find_program_in_path('logitune');
+
+        const switchRow = new Adw.SwitchRow({
+            title: __('Haptic feedback on launch'),
+            subtitle: logitune
+                ? __('Vibration of the mouse via logitune')
+                : __('Requires logitune, which is not installed'),
+            sensitive: !!logitune,
+        });
+        this._settings.bind('launch-haptic', switchRow, 'active',
+            Gio.SettingsBindFlags.DEFAULT);
+
+        const patternRow = new Adw.SpinRow({
+            title: __('Haptic pattern'),
+            adjustment: new Gtk.Adjustment({
+                lower: 0, upper: 14, step_increment: 1, page_increment: 1,
+            }),
+        });
+        this._settings.bind('launch-haptic-pattern', patternRow, 'value',
+            Gio.SettingsBindFlags.DEFAULT);
+
+        const testButton = new Gtk.Button({
+            icon_name: 'media-playback-start-symbolic',
+            tooltip_text: __('Play pattern'),
+            valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        testButton.connect('clicked', () => {
+            try {
+                Gio.Subprocess.new([logitune, 'haptic', `${patternRow.value}`],
+                    Gio.SubprocessFlags.STDOUT_SILENCE |
+                    Gio.SubprocessFlags.STDERR_SILENCE);
+            } catch (e) {
+                logError(e, 'Failed to run logitune');
+            }
+        });
+        patternRow.add_suffix(testButton);
+
+        const updatePatternSensitivity = () =>
+            (patternRow.sensitive = !!logitune && switchRow.active);
+        switchRow.connect('notify::active', updatePatternSensitivity);
+        updatePatternSensitivity();
+
+        const listBox = anchorRow.get_parent();
+        listBox.insert(switchRow, anchorRow.get_index() + 1);
+        listBox.insert(patternRow, anchorRow.get_index() + 2);
+    }
+
     _bindSettings() {
         // Position and size panel
 
@@ -754,6 +808,7 @@ const DockSettings = GObject.registerClass({
             this._settings.bind('show-search', this._builder.get_object(id),
                 'sensitive', Gio.SettingsBindFlags.GET));
         this._addSearchIconRow();
+        this._addLaunchHapticRows();
         this._settings.bind('show-trash',
             this._builder.get_object('show_trash_switch'),
             'active',
