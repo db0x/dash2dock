@@ -36,6 +36,16 @@ import {
 const DASH_ANIMATION_TIME = Dash.DASH_ANIMATION_TIME ?? 200;
 const DASH_VISIBILITY_TIMEOUT = 3;
 
+// Login settling: autostart apps (tray apps, drop-down terminals, Electron
+// helpers …) often map a window for a moment at login and hide it again
+// right away. During the first seconds after the module was loaded (= the
+// login), a newly running app only gets an icon once it has kept running for
+// LOGIN_NEW_APP_DELAY_MS, so these short-lived apps never flash up in the
+// dock. Later on, running apps show up immediately as before.
+const LOGIN_PHASE_US = 20 * GLib.USEC_PER_SEC;
+const LOGIN_NEW_APP_DELAY_MS = 3000;
+const moduleLoaded = GLib.get_monotonic_time();
+
 const Labels = Object.freeze({
     SHOW_MOUNTS: Symbol('show-mounts'),
     FIRST_LAST_CHILD_WORKAROUND: Symbol('first-last-child-workaround'),
@@ -436,6 +446,49 @@ export const DockDash = GObject.registerClass({
             GLib.source_remove(this._showLabelTimeoutId);
             this._showLabelTimeoutId = 0;
         }
+
+        if (this._loginSettleTimeoutId) {
+            GLib.source_remove(this._loginSettleTimeoutId);
+            delete this._loginSettleTimeoutId;
+        }
+    }
+
+    // See LOGIN_PHASE_US. Returns the running apps that may be shown now and
+    // queues a redisplay for the time the next held-back app is due.
+    _filterLoginSettling(running) {
+        const now = GLib.get_monotonic_time();
+        if (now - moduleLoaded > LOGIN_PHASE_US) {
+            delete this._loginFirstSeen;
+            return running;
+        }
+
+        const delayUs = LOGIN_NEW_APP_DELAY_MS * 1000;
+        const firstSeen = this._loginFirstSeen ??= new Map();
+        for (const app of firstSeen.keys()) {
+            if (!running.includes(app))
+                firstSeen.delete(app);
+        }
+
+        let nextDueUs = Infinity;
+        const shown = running.filter(app => {
+            if (!firstSeen.has(app))
+                firstSeen.set(app, now);
+            const dueUs = firstSeen.get(app) + delayUs;
+            if (dueUs <= now)
+                return true;
+            nextDueUs = Math.min(nextDueUs, dueUs);
+            return false;
+        });
+
+        if (nextDueUs !== Infinity && !this._loginSettleTimeoutId) {
+            const ms = Math.ceil((nextDueUs - now) / 1000);
+            this._loginSettleTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                delete this._loginSettleTimeoutId;
+                this._queueRedisplay();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        return shown;
     }
 
 
@@ -1189,7 +1242,7 @@ export const DockDash = GObject.registerClass({
         for (const catId of categorizedAppIds)
             delete favorites[catId];
 
-        let running = this._appSystem.get_running();
+        let running = this._filterLoginSettling(this._appSystem.get_running());
 
         this._scrollView.set({
             xAlign: Clutter.ActorAlign.FILL,

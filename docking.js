@@ -25,6 +25,7 @@ import {
 
 import {
     AnimationUtils,
+    ExtensionUtils,
 } from './dependencies/shell/misc.js';
 
 import {
@@ -54,6 +55,93 @@ const {signals: Signals} = imports;
 const DOCK_DWELL_CHECK_INTERVAL = 100;
 const ICON_ANIMATOR_DURATION = 3000;
 const STARTUP_ANIMATION_TIME = 500;
+
+// Login settling: at login the other extensions are still being enabled after
+// the dock shows up, and one of them (the user theme) restyles the whole shell.
+// So during the login the dock stays hidden until every enabled extension is
+// active, the startup animation is over and the theme has not changed for
+// LOGIN_SETTLE_QUIET_MS; then it fades in. LOGIN_SETTLE_MAX_MS caps the wait.
+const LOGIN_PHASE_US = 30 * GLib.USEC_PER_SEC;
+const LOGIN_SETTLE_QUIET_MS = 500;
+const LOGIN_SETTLE_MAX_MS = 10000;
+const LOGIN_FADE_IN_TIME = 400;
+const moduleLoaded = GLib.get_monotonic_time();
+let loginSettled = false;
+let loginSettledPromise = null;
+
+function allExtensionsSettled() {
+    const {ExtensionState} = ExtensionUtils;
+    const active = ExtensionState.ACTIVE ?? ExtensionState.ENABLED;
+    const disabled = global.settings.get_strv('disabled-extensions');
+    return global.settings.get_strv('enabled-extensions')
+        .filter(uuid => !disabled.includes(uuid))
+        .every(uuid => {
+            const extension = Main.extensionManager.lookup(uuid);
+            if (!extension)
+                return true; // not installed
+            const {state} = extension;
+            // loadExtension() sets ERROR up front; only a real error has a message.
+            return state === active ||
+                state === ExtensionState.OUT_OF_DATE ||
+                (state === ExtensionState.ERROR && !!extension.error);
+        });
+}
+
+// null when the login is over (no need to wait), else a promise that resolves
+// once the shell has settled.
+function waitForLoginSettled() {
+    if (loginSettled)
+        return null;
+    if (!loginSettledPromise &&
+        GLib.get_monotonic_time() - moduleLoaded > LOGIN_PHASE_US) {
+        loginSettled = true;
+        return null;
+    }
+
+    loginSettledPromise ??= new Promise(resolve => {
+        const themeContext = St.ThemeContext.get_for_stage(global.stage);
+        let quietId = 0;
+        let maxId = 0;
+        let stateId = 0;
+        let themeId = 0;
+        let startupId = 0;
+
+        const finish = () => {
+            if (quietId)
+                GLib.source_remove(quietId);
+            if (maxId)
+                GLib.source_remove(maxId);
+            Main.extensionManager.disconnect(stateId);
+            themeContext.disconnect(themeId);
+            Main.layoutManager.disconnect(startupId);
+            loginSettled = true;
+            resolve();
+        };
+        const check = () => {
+            if (quietId)
+                GLib.source_remove(quietId);
+            quietId = 0;
+            if (Main.layoutManager._startingUp || !allExtensionsSettled())
+                return;
+            quietId = GLib.timeout_add(GLib.PRIORITY_LOW, LOGIN_SETTLE_QUIET_MS, () => {
+                quietId = 0;
+                finish();
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+
+        stateId = Main.extensionManager.connect('extension-state-changed', check);
+        themeId = themeContext.connect('changed', check);
+        startupId = Main.layoutManager.connect('startup-complete', check);
+        maxId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LOGIN_SETTLE_MAX_MS, () => {
+            maxId = 0;
+            finish();
+            return GLib.SOURCE_REMOVE;
+        });
+        check();
+    });
+    return loginSettledPromise;
+}
 // Room left unclipped around the dock for magnified icons
 const MAGNIFICATION_OVERFLOW = 1000;
 
@@ -450,7 +538,11 @@ const DockedDash = GObject.registerClass({
                     this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
                     this._trackDock();
                     this._initialize();
-                    this._runStartupAnimation();
+                    const settled = waitForLoginSettled();
+                    if (settled)
+                        settled.then(() => !this._destroyed && this._runStartupAnimation());
+                    else
+                        this._runStartupAnimation();
                 });
         } else {
             this._trackDock();
@@ -458,12 +550,27 @@ const DockedDash = GObject.registerClass({
             // resize glitch we are seeing if the dock is initialized without
             // an animation.
             // $SOMETHING seems to resize it, but it's yet unclear what it is.
+            // At login, also wait until the shell has settled (see
+            // waitForLoginSettled()) and fade in.
             this.opacity = 0;
+            const settled = waitForLoginSettled();
             this._signalsHandler.addWithLabel(Labels.INITIALIZE, global.stage,
                 'after-paint', () => {
                     this._signalsHandler.removeWithLabel(Labels.INITIALIZE);
                     this._initialize();
-                    this.opacity = 255;
+                    if (!settled) {
+                        this.opacity = 255;
+                        return;
+                    }
+                    settled.then(() => {
+                        if (this._destroyed)
+                            return;
+                        this.ease({
+                            opacity: 255,
+                            duration: LOGIN_FADE_IN_TIME,
+                            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                        });
+                    });
                 });
         }
 
@@ -531,6 +638,7 @@ const DockedDash = GObject.registerClass({
     }
 
     _onDestroy() {
+        this._destroyed = true;
         // The dash, intellihide and themeManager have global signals as well internally
         this.dash.destroy();
         this._intellihide.destroy();
