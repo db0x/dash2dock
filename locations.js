@@ -2353,11 +2353,20 @@ class SearchPanel extends CategoryPanel {
         this._content.add_child(this._appsView);
 
         // As many icons in a page as fit the panel width and the height of
-        // the results
+        // the results. The largest icon sets the size of every cell: one
+        // larger than the cells would reach into the next page.
         const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
-        this._appsStrip.add_child(this._appsItems[0]);
-        const [, , itemWidth, itemHeight] = this._appsItems[0].get_preferred_size();
-        this._appsStrip.remove_child(this._appsItems[0]);
+        const measureBox = new St.BoxLayout({vertical: false, opacity: 0});
+        this._appsStrip.add_child(measureBox);
+        let itemWidth = 1, itemHeight = 1;
+        for (const item of this._appsItems) {
+            measureBox.add_child(item);
+            const [, , width, height] = item.get_preferred_size();
+            itemWidth = Math.max(itemWidth, Math.ceil(width));
+            itemHeight = Math.max(itemHeight, Math.ceil(height));
+            measureBox.remove_child(item);
+        }
+        measureBox.destroy();
         const columns = Math.max(1, Math.floor((this._panelWidth - 16) * scaleFactor / itemWidth));
         const rows = Math.max(1, Math.floor(this._resultsHeight * scaleFactor / itemHeight));
         this._appsColumns = columns;
@@ -2367,14 +2376,18 @@ class SearchPanel extends CategoryPanel {
         const pageCount = Math.ceil(this._appsItems.length / this._appsPerPage);
         for (let p = 0; p < pageCount; p++) {
             const layout = new Clutter.GridLayout();
+            // Nothing of a page shows on the next one
             const page = new St.Widget({
                 layout_manager: layout,
                 width: this._appsPageWidth,
                 height: rows * itemHeight,
+                clip_to_allocation: true,
             });
             this._appsItems.slice(p * this._appsPerPage, (p + 1) * this._appsPerPage)
-                .forEach((item, i) => layout.attach(item,
-                    i % columns, Math.floor(i / columns), 1, 1));
+                .forEach((item, i) => {
+                    item.set_size(itemWidth, itemHeight);
+                    layout.attach(item, i % columns, Math.floor(i / columns), 1, 1);
+                });
             this._appsStrip.add_child(page);
         }
         this._appsView.set_size(this._appsPageWidth, rows * itemHeight);
