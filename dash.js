@@ -85,6 +85,10 @@ class DockDashItemContainer extends Dash.DashItemContainer {
         return AppIcons.itemShowLabel.call(this);
     }
 
+    hideLabel() {
+        return AppIcons.itemHideLabel.call(this);
+    }
+
     // we override the method show taken from:
     // https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/main/js/ui/dash.js
     // in order to apply a little modification at the end of the animation
@@ -425,6 +429,15 @@ export const DockDash = GObject.registerClass({
 
     releaseMagnification() {
         this._magnifier?.release();
+    }
+
+    // Magnifies the icons as with the pointer on the given item, then calls
+    // onDone (right away when there is no magnification)
+    magnifyItem(item, onDone) {
+        if (this._magnifier)
+            this._magnifier.magnifyItem(item, onDone);
+        else
+            onDone();
     }
 
     _onDestroy() {
@@ -1529,26 +1542,6 @@ export const DockDash = GObject.registerClass({
             this._shownInitially = true;
 
         addedItems.forEach(({item}) => item.show(animate));
-
-        // ── Category Icons: sourceActor für Panel-Positionierung aktualisieren ──
-        for (const ci of dockManager.categoryIcons) {
-            const categoryApp = ci.getApp();
-            const categoryChild = this._box.get_children().find(actor =>
-                !removedActors.includes(actor) &&
-                actor.child?._delegate?.app === categoryApp);
-            if (categoryChild)
-                ci._sourceActor = categoryChild; // Container, nicht child
-        }
-        // ───────────────────────────────────────────────────────────────────
-
-        // The same for the search icon, on the main dock only
-        if (searchApp && this === dockManager.mainDock?.dash) {
-            const searchChild = this._box.get_children().find(actor =>
-                !removedActors.includes(actor) &&
-                actor.child?._delegate?.app === searchApp);
-            if (searchChild)
-                dockManager.searchIcon._sourceActor = searchChild;
-        }
 
         // This will update the size, and the corresponding number for each icon
         this._updateNumberOverlay();

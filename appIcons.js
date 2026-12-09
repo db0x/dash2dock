@@ -73,6 +73,8 @@ const scrollAction = Object.freeze({
 
 // module "Dash" did not export DASH_ITEM_LABEL_SHOW_TIME, so let's define it.
 const DASH_ITEM_LABEL_SHOW_TIME = Dash.DASH_ITEM_LABEL_SHOW_TIME ?? 150;
+// Slightly slower than the shell's default (100 ms) so tooltips fade out gently.
+const DASH_ITEM_LABEL_HIDE_TIME = 150;
 
 let recentlyClickedAppLoopId = 0;
 let recentlyClickedApp = null;
@@ -746,6 +748,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
     }
 
     shouldShowTooltip() {
+        // No tooltip while the icon's category/search panel is open
+        if (this.app?._d2dPanelOpen)
+            return false;
+
         return super.shouldShowTooltip() && !this._previewMenu?.isOpen &&
             !Docking.DockManager.settings.hideTooltip;
     }
@@ -1705,6 +1711,10 @@ export const DockShowAppsIcon = GObject.registerClass({
         itemShowLabel.call(this, ...args);
     }
 
+    hideLabel(...args) {
+        itemHideLabel.call(this, ...args);
+    }
+
     setForcedHighlight(...args) {
         AppDisplay.AppIcon.prototype.setForcedHighlight.call(this, ...args);
     }
@@ -1804,6 +1814,11 @@ export function itemShowLabel() {
     if (!this._labelText || !this.label.get_stage())
         return;
 
+    // A pending show timeout must not bring the tooltip back while the
+    // icon's panel is open.
+    if (this.child?._delegate?.app?._d2dPanelOpen)
+        return;
+
     this.label.set_text(this._labelText);
     this.label.opacity = 0;
     this.label.show();
@@ -1816,6 +1831,24 @@ export function itemShowLabel() {
         opacity: 255,
         duration: DASH_ITEM_LABEL_SHOW_TIME,
         mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+    });
+    /* eslint-enable no-invalid-this */
+}
+
+/**
+ * This function is used for both DockShowAppsIcon and DockDashItemContainer
+ */
+export function itemHideLabel() {
+    /* eslint-disable no-invalid-this */
+    if (!this.label)
+        return;
+
+    this.label.remove_all_transitions();
+    this.label.ease({
+        opacity: 0,
+        duration: DASH_ITEM_LABEL_HIDE_TIME,
+        mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        onComplete: () => this.label.hide(),
     });
     /* eslint-enable no-invalid-this */
 }

@@ -559,4 +559,34 @@ $dock_style_modes: null, shrink, extended, extended-shrink;
             outline: none;
         }
     }
+
+    // All the apps: the icon with the keyboard focus stands out as the
+    // one under the pointer
+    .d2d-search-apps .overview-tile:focus .overview-icon {
+        background-color: $remark_color;
+    }
+
+    // The pages of all the apps: a dot each, the current one marked
+    .d2d-search-apps-dots {
+        spacing: 2px;
+    }
+
+    .d2d-search-apps-dot {
+        padding: 4px;
+
+        .d2d-search-apps-dot-mark {
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background-color: rgba(255, 255, 255, 0.3);
+        }
+
+        &:hover .d2d-search-apps-dot-mark {
+            background-color: rgba(255, 255, 255, 0.6);
+        }
+
+        &:checked .d2d-search-apps-dot-mark {
+            background-color: rgba(255, 255, 255, 0.95);
+        }
+    }
 }
