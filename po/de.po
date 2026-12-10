@@ -810,3 +810,23 @@ msgstr "Haptik-Muster"
 
 msgid "Play pattern"
 msgstr "Muster abspielen"
+
+msgid "Hide from Search Panel"
+msgstr "Im Such-Panel ausblenden"
+
+msgid "Apps hidden from the search panel"
+msgstr "Im Such-Panel ausgeblendete Apps"
+
+msgid "%d app"
+msgid_plural "%d apps"
+msgstr[0] "%d App"
+msgstr[1] "%d Apps"
+
+msgid "None – hide apps with the menu of their icon in the search panel"
+msgstr "Keine – Apps über das Kontextmenü ihres Icons im Such-Panel ausblenden"
+
+msgid "Not installed"
+msgstr "Nicht installiert"
+
+msgid "Show"
+msgstr "Einblenden"

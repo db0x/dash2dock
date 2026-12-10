@@ -1425,6 +1425,19 @@ const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu {
                 }
             }
 
+            // In all the apps of the search panel: hidden from there,
+            // shown again from the preferences
+            if (this.sourceActor._d2dInAppsPanel) {
+                this._appendSeparator();
+                const item = this._appendMenuItem(__('Hide from Search Panel'));
+                item.connect('activate', () => {
+                    const {settings} = Docking.DockManager;
+                    const hidden = settings.get_strv('search-hidden-apps');
+                    if (!hidden.includes(app.get_id()))
+                        settings.set_strv('search-hidden-apps', [...hidden, app.get_id()]);
+                });
+            }
+
             if (Shell.AppSystem.get_default().lookup_app('org.gnome.Software.desktop') &&
                 this.sourceActor instanceof DockAppIcon &&
                 !this.sourceActor.getSnapName()) {
