@@ -2023,12 +2023,14 @@ const APPS_PAGE_TIME = 250;
 // Icons of all the apps placed between two frames
 const APPS_BUILD_CHUNK = 12;
 
-// Icons of all the apps built ahead at a time, and the pause between, in ms
-const APPS_PREBUILD_CHUNK = 2;
-const APPS_PREBUILD_INTERVAL = 40;
+// Time spent building icons of all the apps ahead at a time, and the pause
+// between, in ms: short enough not to hold up a frame
+const APPS_PREBUILD_BUDGET = 4;
+const APPS_PREBUILD_INTERVAL = 20;
 
-// Time after the start until the icons of all the apps are built ahead, in s
-const APPS_PREBUILD_DELAY = 10;
+// Time after the start (or a change of the dock's icon size) until the icons
+// of all the apps are built ahead, in ms
+const APPS_PREBUILD_DELAY = 2000;
 
 // Time for the search panel to follow the height of its content, in ms
 const SEARCH_RESIZE_TIME = 200;
@@ -2131,6 +2133,18 @@ function getAllApps() {
 class AppsItemCache {
     constructor() {
         this._items = new Map();
+        // The icons built ahead wait here, on the stage but out of sight: so
+        // their style is set and their images are loaded already, instead of
+        // popping in one after the other when the panel first shows them
+        this._holder = new St.Widget({
+            opacity: 0,
+            reactive: false,
+            x: -10000,
+            y: -10000,
+        });
+        Main.layoutManager.uiGroup.insert_child_at_index(this._holder, 0);
+        // Taken down with the stage when the shell quits
+        this._holder.connect('destroy', () => (this._holder = null));
         // Installed or removed apps: the next panel shows the new list, the
         // icons of removed apps go
         Shell.AppSystem.get_default().connectObject('installed-changed',
@@ -2180,8 +2194,12 @@ class AppsItemCache {
         if (!missing.length)
             return;
         this._prebuildId = GLib.timeout_add(GLib.PRIORITY_LOW, APPS_PREBUILD_INTERVAL, () => {
-            for (const app of missing.splice(0, APPS_PREBUILD_CHUNK))
-                this.get(dash, app);
+            const end = GLib.get_monotonic_time() + APPS_PREBUILD_BUDGET * 1000;
+            while (missing.length && GLib.get_monotonic_time() < end) {
+                const item = this.get(dash, missing.shift());
+                if (!item.get_parent())
+                    this._holder?.add_child(item);
+            }
             if (missing.length)
                 return GLib.SOURCE_CONTINUE;
             this._prebuildId = 0;
@@ -2209,18 +2227,33 @@ class AppsItemCache {
                 continue;
             item.hideLabel?.();
             item.get_parent()?.remove_child(item);
+            this._holder?.add_child(item);
         }
     }
 
+    // Removed apps lose their icons. An app whose .desktop file changed may
+    // also have a new Shell.App by now: the icon of the old one goes, the
+    // others show the icon their app has now.
     _prune() {
-        const installed = new Set(Shell.AppSystem.get_default().get_installed()
-            .map(info => info.get_id()));
+        const appSystem = Shell.AppSystem.get_default();
         for (const [app, item] of [...this._items]) {
-            if (!installed.has(app.get_id())) {
+            if (appSystem.lookup_app(app.get_id()) !== app) {
                 this._items.delete(app);
                 item.destroy();
+            } else {
+                AppIcons.refreshIconIfChanged(item.child);
             }
         }
+    }
+
+    /**
+     * Makes the icons made from an icon file again, once it changed
+     *
+     * @param {string} path - The path of the icon file
+     */
+    refreshIconsOfFile(path) {
+        for (const item of this._items.values())
+            AppIcons.refreshIconIfChanged(item.child, path);
     }
 
     clear() {
@@ -2233,6 +2266,7 @@ class AppsItemCache {
     destroy() {
         this.clear();
         Shell.AppSystem.get_default().disconnectObject(this);
+        this._holder?.destroy();
     }
 }
 
@@ -3098,9 +3132,44 @@ export class SearchIcon {
         });
         this._takeOverlayKey();
 
-        // The icons of all the apps, built ahead some time after the start
+        // The icons of all the apps, built ahead right after the start and
+        // again whenever they no longer fit the dock (other dock, icon size)
         this._appsCache = new AppsItemCache();
-        this._prebuildId = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, APPS_PREBUILD_DELAY, () => {
+        const dockManager = Docking.DockManager.getDefault();
+        this._docksReadyId = dockManager.connect('docks-ready', () => this._followDash());
+        Shell.AppSystem.get_default().connectObject('installed-changed',
+            () => this._schedulePrebuild(), this);
+        if (Main.layoutManager._startingUp) {
+            Main.layoutManager.connectObject('startup-complete',
+                () => this._followDash(), this);
+        } else {
+            this._followDash();
+        }
+    }
+
+    refreshIconsOfFile(path) {
+        this._appsCache.refreshIconsOfFile(path);
+    }
+
+    _followDash() {
+        const dash = Docking.DockManager.getDefault().mainDock?.dash;
+        if (dash !== this._prebuildDash) {
+            this._prebuildDash?.disconnectObject(this);
+            this._prebuildDash = dash;
+            dash?.connectObject(
+                'icon-size-changed', () => this._schedulePrebuild(),
+                'destroy', () => (this._prebuildDash = null),
+                this);
+        }
+        this._schedulePrebuild();
+    }
+
+    _schedulePrebuild() {
+        if (Main.layoutManager._startingUp)
+            return;
+        if (this._prebuildId)
+            GLib.source_remove(this._prebuildId);
+        this._prebuildId = GLib.timeout_add(GLib.PRIORITY_LOW, APPS_PREBUILD_DELAY, () => {
             this._prebuildId = 0;
             this._prebuildApps();
             return GLib.SOURCE_REMOVE;
@@ -3265,6 +3334,14 @@ export class SearchIcon {
             GLib.source_remove(this._prebuildId);
             this._prebuildId = 0;
         }
+        if (this._docksReadyId) {
+            Docking.DockManager.getDefault()?.disconnect(this._docksReadyId);
+            this._docksReadyId = 0;
+        }
+        Shell.AppSystem.get_default().disconnectObject(this);
+        Main.layoutManager.disconnectObject(this);
+        this._prebuildDash?.disconnectObject(this);
+        this._prebuildDash = null;
         if (this._iconChangedId) {
             this._settings.disconnect(this._iconChangedId);
             this._iconChangedId = 0;

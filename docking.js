@@ -34,6 +34,7 @@ import {
     DockDash,
     DesktopIconsIntegration,
     FileManager1API,
+    IconFiles,
     Intellihide,
     LauncherAPI,
     Locations,
@@ -1990,6 +1991,12 @@ export class DockManager {
         this._notificationsMonitor = new NotificationsMonitor.NotificationsMonitor();
         this._windowTracker = Shell.WindowTracker.get_default();
 
+        // Icon files overwritten in place: the docks show the new images
+        this._iconFilesWatcher = new IconFiles.IconFilesWatcher(path => {
+            this._allDocks.forEach(dock => dock.dash.refreshIconsOfFile(path));
+            this._searchIcon?.refreshIconsOfFile(path);
+        });
+
         const needsRemoteModel = () =>
             !this._notificationsMonitor.dndMode && this._settings.showIconsEmblems;
 
@@ -2040,6 +2047,7 @@ export class DockManager {
         this._createDocks();
 
         this._overrideAppMenus();
+        this._hideHelperWindows();
 
         // status variable: true when the overview is shown through the dash
         // applications button.
@@ -2131,6 +2139,10 @@ export class DockManager {
 
     get categoryIcons() {
         return this._categoryIcons ?? [];
+    }
+
+    get iconFilesWatcher() {
+        return this._iconFilesWatcher;
     }
 
     get searchIcon() {
@@ -3270,6 +3282,42 @@ export class DockManager {
         this.searchController._setSearchActive(false);
     }
 
+    // Keep helper windows (see Utils.isHiddenWindow) out of the overview and
+    // the window switchers (Alt+Tab, Super+Tab both build on get_tab_list),
+    // and refresh the docks when a window's title turns it into one.
+    _hideHelperWindows() {
+        this._methodInjections.add(Workspace.Workspace.prototype,
+            '_isOverviewWindow', function (originalFunction, window) {
+                /* eslint-disable no-invalid-this */
+                return originalFunction.call(this, window) &&
+                    !Utils.isHiddenWindow(window);
+                /* eslint-enable no-invalid-this */
+            });
+
+        this._methodInjections.add(Meta.Display.prototype,
+            'get_tab_list', function (originalFunction, ...args) {
+                /* eslint-disable no-invalid-this */
+                return originalFunction.call(this, ...args).filter(w =>
+                    !Utils.isHiddenWindow(w));
+                /* eslint-enable no-invalid-this */
+            });
+
+        const queueRedisplay = () =>
+            this._allDocks.forEach(dock => dock.dash._queueRedisplay());
+        const watchTitle = window => window.connectObject('notify::title', () => {
+            if (Utils.isHiddenWindow(window))
+                queueRedisplay();
+        }, this);
+        global.get_window_actors().forEach(a => watchTitle(a.meta_window));
+        global.display.connectObject('window-created',
+            (_display, window) => watchTitle(window), this);
+    }
+
+    _unhideHelperWindows() {
+        global.display.disconnectObject(this);
+        global.get_window_actors().forEach(a => a.meta_window.disconnectObject(this));
+    }
+
     _overrideAppMenus() {
         this._methodInjections.add(AppMenu.AppMenu.prototype,
             '_updateFavoriteItem', function (originalFunction, ...args) {
@@ -3287,6 +3335,9 @@ export class DockManager {
 
     destroy() {
         this.emit('destroy');
+        this._unhideHelperWindows();
+        this._iconFilesWatcher?.destroy();
+        this._iconFilesWatcher = null;
         if (this._toggleLater) {
             Utils.laterRemove(this._toggleLater);
             delete this._toggleLater;

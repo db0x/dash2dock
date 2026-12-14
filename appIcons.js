@@ -29,6 +29,7 @@ import {
     AppIconIndicators,
     DBusMenuUtils,
     Docking,
+    IconFiles,
     Locations,
     Magnification,
     Theming,
@@ -1611,6 +1612,34 @@ function isWindowUrgent(w) {
 }
 
 /**
+ * Makes the icon of an app icon again when its app shows another icon by
+ * now (a changed .desktop file), or when the icon file it is made from
+ * changed. Icons not shown as a plain St.Icon, like the composite icon of
+ * a category, are always made again.
+ *
+ * @param {object} appIcon - A dock app icon (with .app and .icon)
+ * @param {string} [changedFile] - The path of an icon file that changed
+ */
+export function refreshIconIfChanged(appIcon, changedFile = null) {
+    const baseIcon = appIcon?.icon;
+    if (!baseIcon?.update)
+        return;
+    const shown = baseIcon.icon;
+    const gicon = appIcon.app?.get_icon?.();
+    if (shown instanceof St.Icon && gicon) {
+        // An icon file changed earlier shows its new content instead
+        const expected = Docking.DockManager.getDefault()?.iconFilesWatcher
+            ?.freshIcon(gicon) ?? gicon;
+        const unchanged = changedFile
+            ? !IconFiles.IconFilesWatcher.isFromFile(gicon, changedFile)
+            : shown.gicon === expected || !!shown.gicon?.equal(expected);
+        if (unchanged)
+            return;
+    }
+    baseIcon.update();
+}
+
+/**
  * Filter out unnecessary windows, for instance
  * nautilus desktop window.
  *
@@ -1637,7 +1666,7 @@ export function getInterestingWindows(windows, monitorIndex) {
         });
     }
 
-    return windows.filter(w => !w.skipTaskbar);
+    return windows.filter(w => !w.skipTaskbar && !Utils.isHiddenWindow(w));
 }
 
 /**

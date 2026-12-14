@@ -343,6 +343,7 @@ export const DockDash = GObject.registerClass({
             () => {
                 AppFavorites.getAppFavorites().reload();
                 this._queueRedisplay();
+                this._refreshChangedIcons();
             },
         ], [
             AppFavorites.getAppFavorites(),
@@ -1074,6 +1075,24 @@ export const DockDash = GObject.registerClass({
     /**
      * Return an array with the "proper" appIcons currently in the dash
      */
+    // A .desktop file changed: the shell keeps the Shell.App of a running
+    // app and only swaps its app info, so the icon shown would stay the
+    // old one until the next login
+    _refreshChangedIcons() {
+        this.getAppIcons().forEach(appIcon =>
+            AppIcons.refreshIconIfChanged(appIcon));
+    }
+
+    /**
+     * Makes the icons made from an icon file again, once it changed
+     *
+     * @param {string} path - The path of the icon file
+     */
+    refreshIconsOfFile(path) {
+        this.getAppIcons().forEach(appIcon =>
+            AppIcons.refreshIconIfChanged(appIcon, path));
+    }
+
     getAppIcons() {
         // Only consider children which are "proper"
         // icons (i.e. ignoring drag placeholders) and which are not
@@ -1256,6 +1275,12 @@ export const DockDash = GObject.registerClass({
             delete favorites[catId];
 
         let running = this._filterLoginSettling(this._appSystem.get_running());
+        // Drop apps whose windows are all helper windows that must stay
+        // hidden (see Utils.isHiddenWindow), e.g. Wine's "OpenGL Renderer"
+        running = running.filter(app => {
+            const windows = app.get_windows();
+            return !windows.length || !windows.every(w => Utils.isHiddenWindow(w));
+        });
 
         this._scrollView.set({
             xAlign: Clutter.ActorAlign.FILL,

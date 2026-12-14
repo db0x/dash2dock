@@ -820,3 +820,19 @@ export function addActor(element, actor) {
 
 export const clamp = (v, m, M) => Math.min(Math.max(v, m), M);
 export const clampDouble = v => clamp(v, 0, 1);
+
+// Helper windows some apps open next to their real window and that should
+// never show up anywhere (dock, overview, window switcher). Matched against
+// the exact window title.
+// - "OpenGL Renderer": spawned by Wine/Proton games (e.g. Monkey Island SE)
+const HIDDEN_WINDOW_TITLES = new Set([
+    'OpenGL Renderer',
+]);
+
+/**
+ * @param {Meta.Window} metaWindow
+ * @returns {boolean} whether the window should be hidden everywhere
+ */
+export function isHiddenWindow(metaWindow) {
+    return HIDDEN_WINDOW_TITLES.has(metaWindow?.get_title?.());
+}
