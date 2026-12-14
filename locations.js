@@ -2655,18 +2655,28 @@ class SearchPanel extends CategoryPanel {
 
         firstItems.forEach((item, index) => this._placeAppsItem(item, index));
 
-        // The others follow a few between two frames: building all of them
-        // at once stalls the shell for a moment
+        // The first page, the one seen, is filled at once. The other pages
+        // follow between two frames: those built ahead already (usually all
+        // of them) in one go, as placing them is quick; icons not built yet
+        // a few at a time, building many at once stalls the shell.
         let next = firstItems.length;
-        this._appsBuildId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            const stop = Math.min(next + APPS_BUILD_CHUNK, apps.length);
-            for (; next < stop; next++)
-                this._placeAppsItem(this._createAppsItem(dash, apps[next]), next);
-            if (next < apps.length)
-                return GLib.SOURCE_CONTINUE;
-            this._appsBuildId = 0;
-            return GLib.SOURCE_REMOVE;
-        });
+        const firstPageEnd = Math.min(this._appsPerPage, apps.length);
+        for (; next < firstPageEnd; next++)
+            this._placeAppsItem(this._createAppsItem(dash, apps[next]), next);
+        if (next < apps.length) {
+            this._appsBuildId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                let built = 0;
+                for (; next < apps.length && built < APPS_BUILD_CHUNK; next++) {
+                    if (!this._appsCache.has(dash, apps[next]))
+                        built++;
+                    this._placeAppsItem(this._createAppsItem(dash, apps[next]), next);
+                }
+                if (next < apps.length)
+                    return GLib.SOURCE_CONTINUE;
+                this._appsBuildId = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+        }
 
         // A dot for each page, the current one marked: a click turns there
         this._appsDots = new St.BoxLayout({
