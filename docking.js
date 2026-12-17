@@ -2037,11 +2037,12 @@ export class DockManager {
         // Connect relevant signals to the toggling function
         this._bindSettingsChanges();
 
-        this._ensureLocations();
-
-        /* Array of all the docks created */
+        /* Array of all the docks created. Set before _ensureLocations():
+         * the search icon reads mainDock while it is being built. */
         this._allDocks = [];
         this._unredirectInhibited = false;
+
+        this._ensureLocations();
         this._signalsHandler.add(global.display, 'in-fullscreen-changed',
             () => this._updateUnredirect());
         this._createDocks();
@@ -2126,7 +2127,7 @@ export class DockManager {
     }
 
     get mainDock() {
-        return this._allDocks[0] ?? null;
+        return this._allDocks?.[0] ?? null;
     }
 
     get removables() {
