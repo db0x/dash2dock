@@ -25,6 +25,7 @@ import {
 
 import {
     AnimationUtils,
+    ExtensionUtils,
 } from './dependencies/shell/misc.js';
 
 import {
@@ -33,6 +34,7 @@ import {
     DockDash,
     DesktopIconsIntegration,
     FileManager1API,
+    IconFiles,
     Intellihide,
     LauncherAPI,
     Locations,
@@ -54,6 +56,93 @@ const {signals: Signals} = imports;
 const DOCK_DWELL_CHECK_INTERVAL = 100;
 const ICON_ANIMATOR_DURATION = 3000;
 const STARTUP_ANIMATION_TIME = 500;
+
+// Login settling: at login the other extensions are still being enabled after
+// the dock shows up, and one of them (the user theme) restyles the whole shell.
+// So during the login the dock stays hidden until every enabled extension is
+// active, the startup animation is over and the theme has not changed for
+// LOGIN_SETTLE_QUIET_MS; then it fades in. LOGIN_SETTLE_MAX_MS caps the wait.
+const LOGIN_PHASE_US = 30 * GLib.USEC_PER_SEC;
+const LOGIN_SETTLE_QUIET_MS = 500;
+const LOGIN_SETTLE_MAX_MS = 10000;
+const LOGIN_FADE_IN_TIME = 400;
+const moduleLoaded = GLib.get_monotonic_time();
+let loginSettled = false;
+let loginSettledPromise = null;
+
+function allExtensionsSettled() {
+    const {ExtensionState} = ExtensionUtils;
+    const active = ExtensionState.ACTIVE ?? ExtensionState.ENABLED;
+    const disabled = global.settings.get_strv('disabled-extensions');
+    return global.settings.get_strv('enabled-extensions')
+        .filter(uuid => !disabled.includes(uuid))
+        .every(uuid => {
+            const extension = Main.extensionManager.lookup(uuid);
+            if (!extension)
+                return true; // not installed
+            const {state} = extension;
+            // loadExtension() sets ERROR up front; only a real error has a message.
+            return state === active ||
+                state === ExtensionState.OUT_OF_DATE ||
+                (state === ExtensionState.ERROR && !!extension.error);
+        });
+}
+
+// null when the login is over (no need to wait), else a promise that resolves
+// once the shell has settled.
+function waitForLoginSettled() {
+    if (loginSettled)
+        return null;
+    if (!loginSettledPromise &&
+        GLib.get_monotonic_time() - moduleLoaded > LOGIN_PHASE_US) {
+        loginSettled = true;
+        return null;
+    }
+
+    loginSettledPromise ??= new Promise(resolve => {
+        const themeContext = St.ThemeContext.get_for_stage(global.stage);
+        let quietId = 0;
+        let maxId = 0;
+        let stateId = 0;
+        let themeId = 0;
+        let startupId = 0;
+
+        const finish = () => {
+            if (quietId)
+                GLib.source_remove(quietId);
+            if (maxId)
+                GLib.source_remove(maxId);
+            Main.extensionManager.disconnect(stateId);
+            themeContext.disconnect(themeId);
+            Main.layoutManager.disconnect(startupId);
+            loginSettled = true;
+            resolve();
+        };
+        const check = () => {
+            if (quietId)
+                GLib.source_remove(quietId);
+            quietId = 0;
+            if (Main.layoutManager._startingUp || !allExtensionsSettled())
+                return;
+            quietId = GLib.timeout_add(GLib.PRIORITY_LOW, LOGIN_SETTLE_QUIET_MS, () => {
+                quietId = 0;
+                finish();
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+
+        stateId = Main.extensionManager.connect('extension-state-changed', check);
+        themeId = themeContext.connect('changed', check);
+        startupId = Main.layoutManager.connect('startup-complete', check);
+        maxId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LOGIN_SETTLE_MAX_MS, () => {
+            maxId = 0;
+            finish();
+            return GLib.SOURCE_REMOVE;
+        });
+        check();
+    });
+    return loginSettledPromise;
+}
 // Room left unclipped around the dock for magnified icons
 const MAGNIFICATION_OVERFLOW = 1000;
 
@@ -450,7 +539,11 @@ const DockedDash = GObject.registerClass({
                     this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
                     this._trackDock();
                     this._initialize();
-                    this._runStartupAnimation();
+                    const settled = waitForLoginSettled();
+                    if (settled)
+                        settled.then(() => !this._destroyed && this._runStartupAnimation());
+                    else
+                        this._runStartupAnimation();
                 });
         } else {
             this._trackDock();
@@ -458,12 +551,27 @@ const DockedDash = GObject.registerClass({
             // resize glitch we are seeing if the dock is initialized without
             // an animation.
             // $SOMETHING seems to resize it, but it's yet unclear what it is.
+            // At login, also wait until the shell has settled (see
+            // waitForLoginSettled()) and fade in.
             this.opacity = 0;
+            const settled = waitForLoginSettled();
             this._signalsHandler.addWithLabel(Labels.INITIALIZE, global.stage,
                 'after-paint', () => {
                     this._signalsHandler.removeWithLabel(Labels.INITIALIZE);
                     this._initialize();
-                    this.opacity = 255;
+                    if (!settled) {
+                        this.opacity = 255;
+                        return;
+                    }
+                    settled.then(() => {
+                        if (this._destroyed)
+                            return;
+                        this.ease({
+                            opacity: 255,
+                            duration: LOGIN_FADE_IN_TIME,
+                            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                        });
+                    });
                 });
         }
 
@@ -531,6 +639,7 @@ const DockedDash = GObject.registerClass({
     }
 
     _onDestroy() {
+        this._destroyed = true;
         // The dash, intellihide and themeManager have global signals as well internally
         this.dash.destroy();
         this._intellihide.destroy();
@@ -1577,7 +1686,7 @@ const DockedDash = GObject.registerClass({
 
     activateApp(appIndex) {
         const children = this.dash._box.get_children().filter(
-            actor => !!actor.child?.app);
+            actor => !!actor.child?.app && !actor.child.app.isSearch);
 
         // Apps currently in the dash
         const apps = children.map(actor => actor.child);
@@ -1869,6 +1978,10 @@ export class DockManager {
 
         this._iconTheme = new St.IconTheme();
 
+        // Logitech mouse tool: if installed, launches from the dock play a
+        // haptic feedback on the mouse
+        this._logitunePath = GLib.find_program_in_path('logitune');
+
         this._strutsManager = new StrutsManager();
         this._desktopIconsUsableArea = new DesktopIconsIntegration.DesktopIconsUsableAreaClass(extension);
         this._oldDash = Main.overview.isDummy ? null : Main.overview.dash;
@@ -1877,6 +1990,12 @@ export class DockManager {
         this._appSpread = new AppSpread.AppSpread();
         this._notificationsMonitor = new NotificationsMonitor.NotificationsMonitor();
         this._windowTracker = Shell.WindowTracker.get_default();
+
+        // Icon files overwritten in place: the docks show the new images
+        this._iconFilesWatcher = new IconFiles.IconFilesWatcher(path => {
+            this._allDocks.forEach(dock => dock.dash.refreshIconsOfFile(path));
+            this._searchIcon?.refreshIconsOfFile(path);
+        });
 
         const needsRemoteModel = () =>
             !this._notificationsMonitor.dndMode && this._settings.showIconsEmblems;
@@ -1918,16 +2037,18 @@ export class DockManager {
         // Connect relevant signals to the toggling function
         this._bindSettingsChanges();
 
-        this._ensureLocations();
-
-        /* Array of all the docks created */
+        /* Array of all the docks created. Set before _ensureLocations():
+         * the search icon reads mainDock while it is being built. */
         this._allDocks = [];
         this._unredirectInhibited = false;
+
+        this._ensureLocations();
         this._signalsHandler.add(global.display, 'in-fullscreen-changed',
             () => this._updateUnredirect());
         this._createDocks();
 
         this._overrideAppMenus();
+        this._hideHelperWindows();
 
         // status variable: true when the overview is shown through the dash
         // applications button.
@@ -1936,6 +2057,29 @@ export class DockManager {
 
     static getDefault() {
         return DockManager._singleton;
+    }
+
+    /**
+     * Plays a haptic feedback on the mouse via logitune, if installed and
+     * the current event comes from a mouse click.
+     */
+    playLaunchHaptic() {
+        if (!this._logitunePath || !this.settings.launchHaptic)
+            return;
+
+        const type = Clutter.get_current_event()?.type();
+        if (type !== Clutter.EventType.BUTTON_PRESS &&
+            type !== Clutter.EventType.BUTTON_RELEASE)
+            return;
+
+        try {
+            Gio.Subprocess.new([this._logitunePath, 'haptic',
+                `${this.settings.launchHapticPattern}`],
+                Gio.SubprocessFlags.STDOUT_SILENCE |
+                Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch (e) {
+            logError(e, 'Failed to run logitune');
+        }
     }
 
     static get allDocks() {
@@ -1983,7 +2127,7 @@ export class DockManager {
     }
 
     get mainDock() {
-        return this._allDocks[0] ?? null;
+        return this._allDocks?.[0] ?? null;
     }
 
     get removables() {
@@ -1996,6 +2140,14 @@ export class DockManager {
 
     get categoryIcons() {
         return this._categoryIcons ?? [];
+    }
+
+    get iconFilesWatcher() {
+        return this._iconFilesWatcher;
+    }
+
+    get searchIcon() {
+        return this._searchIcon;
     }
 
     // ── User-Category Management ────────────────────────────────────────────
@@ -2269,7 +2421,14 @@ export class DockManager {
     }
 
     _ensureLocations() {
-        const {showMounts, showTrash} = this.settings;
+        const {showMounts, showTrash, showSearch} = this.settings;
+
+        if (showSearch && !this._searchIcon) {
+            this._searchIcon = new Locations.SearchIcon(this._settings);
+        } else if (!showSearch && this._searchIcon) {
+            this._searchIcon.destroy();
+            this._searchIcon = null;
+        }
 
         if (showTrash || showMounts) {
             if (!this._fm1Client)
@@ -2481,6 +2640,17 @@ export class DockManager {
             this._settings,
             'changed::show-trash',
             () => this._ensureLocations(),
+        ], [
+            this._settings,
+            'changed::show-search',
+            () => {
+                this._ensureLocations();
+                DockManager.allDocks.forEach(dock => dock.dash._queueRedisplay());
+            },
+        ], [
+            this._settings,
+            'changed::search-position',
+            () => DockManager.allDocks.forEach(dock => dock.dash._queueRedisplay()),
         ], [
             this._settings,
             'changed::show-mounts',
@@ -3113,6 +3283,42 @@ export class DockManager {
         this.searchController._setSearchActive(false);
     }
 
+    // Keep helper windows (see Utils.isHiddenWindow) out of the overview and
+    // the window switchers (Alt+Tab, Super+Tab both build on get_tab_list),
+    // and refresh the docks when a window's title turns it into one.
+    _hideHelperWindows() {
+        this._methodInjections.add(Workspace.Workspace.prototype,
+            '_isOverviewWindow', function (originalFunction, window) {
+                /* eslint-disable no-invalid-this */
+                return originalFunction.call(this, window) &&
+                    !Utils.isHiddenWindow(window);
+                /* eslint-enable no-invalid-this */
+            });
+
+        this._methodInjections.add(Meta.Display.prototype,
+            'get_tab_list', function (originalFunction, ...args) {
+                /* eslint-disable no-invalid-this */
+                return originalFunction.call(this, ...args).filter(w =>
+                    !Utils.isHiddenWindow(w));
+                /* eslint-enable no-invalid-this */
+            });
+
+        const queueRedisplay = () =>
+            this._allDocks.forEach(dock => dock.dash._queueRedisplay());
+        const watchTitle = window => window.connectObject('notify::title', () => {
+            if (Utils.isHiddenWindow(window))
+                queueRedisplay();
+        }, this);
+        global.get_window_actors().forEach(a => watchTitle(a.meta_window));
+        global.display.connectObject('window-created',
+            (_display, window) => watchTitle(window), this);
+    }
+
+    _unhideHelperWindows() {
+        global.display.disconnectObject(this);
+        global.get_window_actors().forEach(a => a.meta_window.disconnectObject(this));
+    }
+
     _overrideAppMenus() {
         this._methodInjections.add(AppMenu.AppMenu.prototype,
             '_updateFavoriteItem', function (originalFunction, ...args) {
@@ -3130,6 +3336,9 @@ export class DockManager {
 
     destroy() {
         this.emit('destroy');
+        this._unhideHelperWindows();
+        this._iconFilesWatcher?.destroy();
+        this._iconFilesWatcher = null;
         if (this._toggleLater) {
             Utils.laterRemove(this._toggleLater);
             delete this._toggleLater;
@@ -3147,6 +3356,8 @@ export class DockManager {
         this._appSpread.destroy();
         this._trash?.destroy();
         this._trash = null;
+        this._searchIcon?.destroy();
+        this._searchIcon = null;
         this._categoryIcons?.forEach(ci => ci.destroy());
         this._categoryIcons = [];
         Locations.unWrapFileManagerApp();

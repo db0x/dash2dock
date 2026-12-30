@@ -13,6 +13,7 @@ import {
     // Use __ () and N__() for the extension gettext domain, and reuse
     // the shell domain with the default _() and N_()
     gettext as __,
+    ngettext as N__,
 } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 const SCALE_UPDATE_TIMEOUT = 500;
@@ -410,6 +411,140 @@ const DockSettings = GObject.registerClass({
         this._builder.get_object('note_about_fixed_size_icon').set_visible(!sensitive);
     }
 
+    /**
+     * The name of the search icon, with a preview of it: an Adw.EntryRow
+     * right below the search row, a GtkEntry in a list row is not editable.
+     */
+    _addSearchIconRow() {
+        const searchRow = this._builder.get_object('listboxrow_show_search');
+        const row = new Adw.EntryRow({title: __('Icon of the search icon')});
+        const preview = new Gtk.Image({pixel_size: 32});
+        row.add_suffix(preview);
+
+        const updatePreview = () => (preview.icon_name = row.text || 'gnome-search-tool');
+        row.connect('notify::text', updatePreview);
+        this._settings.bind('search-icon', row, 'text', Gio.SettingsBindFlags.DEFAULT);
+        this._settings.bind('show-search', row, 'sensitive', Gio.SettingsBindFlags.GET);
+        updatePreview();
+
+        searchRow.get_parent().insert(row, searchRow.get_index() + 1);
+    }
+
+    /**
+     * The apps hidden from the search panel (from the menu of their icon
+     * there), each with a button to show it again: an expander row below
+     * the row of the search icon.
+     */
+    _addSearchHiddenAppsRow() {
+        const anchorRow = this._builder.get_object('listboxrow_show_search');
+        const row = new Adw.ExpanderRow({
+            title: __('Apps hidden from the search panel'),
+        });
+        this._settings.bind('show-search', row, 'sensitive', Gio.SettingsBindFlags.GET);
+
+        let appRows = [];
+        const update = () => {
+            appRows.forEach(appRow => row.remove(appRow));
+            appRows = [];
+
+            const hidden = this._settings.get_strv('search-hidden-apps');
+            row.subtitle = hidden.length
+                ? N__('%d app', '%d apps', hidden.length).format(hidden.length)
+                : __('None – hide apps with the menu of their icon in the search panel');
+            row.enable_expansion = hidden.length > 0;
+            if (!hidden.length)
+                row.expanded = false;
+
+            const apps = hidden.map(id => {
+                let info = null;
+                try {
+                    info = Gio.DesktopAppInfo.new(id);
+                } catch {}
+                return {id, info, name: info?.get_display_name() ?? id};
+            }).sort((a, b) => a.name.localeCompare(b.name));
+
+            for (const {id, info, name} of apps) {
+                const appRow = new Adw.ActionRow({
+                    title: GLib.markup_escape_text(name, -1),
+                    subtitle: info ? '' : __('Not installed'),
+                });
+                const icon = info?.get_icon();
+                appRow.add_prefix(icon
+                    ? new Gtk.Image({gicon: icon, pixel_size: 32})
+                    : new Gtk.Image({icon_name: 'application-x-executable', pixel_size: 32}));
+                const showButton = new Gtk.Button({
+                    label: __('Show'),
+                    valign: Gtk.Align.CENTER,
+                });
+                showButton.connect('clicked', () => {
+                    this._settings.set_strv('search-hidden-apps',
+                        this._settings.get_strv('search-hidden-apps').filter(h => h !== id));
+                });
+                appRow.add_suffix(showButton);
+                row.add_row(appRow);
+                appRows.push(appRow);
+            }
+        };
+        this._settings.connect('changed::search-hidden-apps', update);
+        update();
+
+        anchorRow.get_parent().insert(row, anchorRow.get_index() + 2);
+    }
+
+    /**
+     * Haptic feedback on launch via logitune: a switch and the pattern,
+     * right below the magnification row. Insensitive without logitune.
+     */
+    _addLaunchHapticRows() {
+        const anchorRow = this._builder.get_object('magnification_listboxrow');
+        const logitune = GLib.find_program_in_path('logitune');
+
+        const switchRow = new Adw.SwitchRow({
+            title: __('Haptic feedback on launch'),
+            subtitle: logitune
+                ? __('Vibration of the mouse via logitune')
+                : __('Requires logitune, which is not installed'),
+            sensitive: !!logitune,
+        });
+        this._settings.bind('launch-haptic', switchRow, 'active',
+            Gio.SettingsBindFlags.DEFAULT);
+
+        const patternRow = new Adw.SpinRow({
+            title: __('Haptic pattern'),
+            adjustment: new Gtk.Adjustment({
+                lower: 0, upper: 14, step_increment: 1, page_increment: 1,
+            }),
+        });
+        this._settings.bind('launch-haptic-pattern', patternRow, 'value',
+            Gio.SettingsBindFlags.DEFAULT);
+
+        const testButton = new Gtk.Button({
+            icon_name: 'media-playback-start-symbolic',
+            tooltip_text: __('Play pattern'),
+            valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        testButton.connect('clicked', () => {
+            try {
+                Gio.Subprocess.new([logitune, 'haptic', `${patternRow.value}`],
+                    Gio.SubprocessFlags.STDOUT_SILENCE |
+                    Gio.SubprocessFlags.STDERR_SILENCE);
+            } catch (e) {
+                logError(e, 'Failed to run logitune');
+            }
+        });
+        patternRow.add_suffix(testButton);
+
+        const updatePatternSensitivity = () =>
+            (patternRow.sensitive = !!logitune && switchRow.active);
+        switchRow.connect('notify::active', updatePatternSensitivity);
+        updatePatternSensitivity();
+
+        const listBox = anchorRow.get_parent();
+        listBox.insert(switchRow, anchorRow.get_index() + 1);
+        listBox.insert(patternRow, anchorRow.get_index() + 2);
+    }
+
     _bindSettings() {
         // Position and size panel
 
@@ -723,6 +858,20 @@ const DockSettings = GObject.registerClass({
             this._builder.get_object('show_favorite_switch'),
             'active',
             Gio.SettingsBindFlags.DEFAULT);
+        this._settings.bind('show-search',
+            this._builder.get_object('show_search_switch'),
+            'active',
+            Gio.SettingsBindFlags.DEFAULT);
+        this._settings.bind('search-position',
+            this._builder.get_object('search_position_combo'),
+            'active-id',
+            Gio.SettingsBindFlags.DEFAULT);
+        ['search_position_combo', 'search_position_label'].forEach(id =>
+            this._settings.bind('show-search', this._builder.get_object(id),
+                'sensitive', Gio.SettingsBindFlags.GET));
+        this._addSearchIconRow();
+        this._addSearchHiddenAppsRow();
+        this._addLaunchHapticRows();
         this._settings.bind('show-trash',
             this._builder.get_object('show_trash_switch'),
             'active',

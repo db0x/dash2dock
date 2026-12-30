@@ -211,6 +211,34 @@ export class DockMagnifier {
         }
     }
 
+    /**
+     * Magnifies the icons as if the pointer were on the middle of the given
+     * item (as when a panel opens from it with the keyboard), then calls
+     * onDone once the icons are grown.
+     *
+     * @param {Clutter.Actor} item The dock item
+     * @param {Function} onDone Called when done, also if nothing is magnified
+     */
+    magnifyItem(item, onDone) {
+        if (!this._enabled || !item) {
+            onDone();
+            return;
+        }
+
+        const [start, size] = this._getExtent(item);
+        this._pointer = start + size / 2;
+        this._setMagnifying(true);
+        this._animateTo(1);
+        this._update();
+
+        if (!this._timeline) {
+            onDone();
+            return;
+        }
+        // Also when stopped, so the caller is never left waiting
+        this._timeline.connect('stopped', () => onDone());
+    }
+
     _isPointerOnDock([x, y]) {
         const contains = actor => {
             const [ax, ay] = actor.get_transformed_position();

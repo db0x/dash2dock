@@ -184,6 +184,10 @@ msgstr "Papierkorb"
 msgid "Empty Trash"
 msgstr "Papierkorb leeren"
 
+#: locations.js
+msgid "Search"
+msgstr "Suche"
+
 #: locations.js:1049
 #, javascript-format
 msgid "Failed to launch “%s”"
@@ -403,6 +407,26 @@ msgid "Put <i>Show Applications</i> in a dock edge when using Panel mode"
 msgstr ""
 "<i>Anwendungen anzeigen</i> in einen Dock-Rand setzen, wenn der Panel-Modus "
 "verwendet wird"
+
+#: Settings.ui
+msgid "Show search icon"
+msgstr "Such-Icon anzeigen"
+
+#: Settings.ui
+msgid "Position of the search icon"
+msgstr "Position des Such-Icons"
+
+#: Settings.ui
+msgid "Left (start)"
+msgstr "Links (Anfang)"
+
+#: Settings.ui
+msgid "Right (end)"
+msgstr "Rechts (Ende)"
+
+#: prefs.js
+msgid "Icon of the search icon"
+msgstr "Icon des Such-Icons"
 
 #: Settings.ui.h:54
 msgid "Show trash can"
@@ -768,3 +792,41 @@ msgstr "Geschwindigkeit beim Abbauen"
 
 msgid "%s icons"
 msgstr "%s Icons"
+
+msgid "Dock Settings"
+msgstr "Dock-Einstellungen"
+
+msgid "Haptic feedback on launch"
+msgstr "Haptisches Feedback beim Starten"
+
+msgid "Vibration of the mouse via logitune"
+msgstr "Vibration der Maus über logitune"
+
+msgid "Requires logitune, which is not installed"
+msgstr "Benötigt logitune, das nicht installiert ist"
+
+msgid "Haptic pattern"
+msgstr "Haptik-Muster"
+
+msgid "Play pattern"
+msgstr "Muster abspielen"
+
+msgid "Hide from Search Panel"
+msgstr "Im Such-Panel ausblenden"
+
+msgid "Apps hidden from the search panel"
+msgstr "Im Such-Panel ausgeblendete Apps"
+
+msgid "%d app"
+msgid_plural "%d apps"
+msgstr[0] "%d App"
+msgstr[1] "%d Apps"
+
+msgid "None – hide apps with the menu of their icon in the search panel"
+msgstr "Keine – Apps über das Kontextmenü ihres Icons im Such-Panel ausblenden"
+
+msgid "Not installed"
+msgstr "Nicht installiert"
+
+msgid "Show"
+msgstr "Einblenden"

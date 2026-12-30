@@ -12,6 +12,7 @@ import {
 
 import {
     Main,
+    Search,
     ShellMountOperation,
 } from './dependencies/shell/ui.js';
 
@@ -33,6 +34,7 @@ const {signals: Signals} = imports;
 
 const FALLBACK_REMOVABLE_MEDIA_ICON = 'drive-removable-media';
 const FALLBACK_TRASH_ICON = 'user-trash';
+const FALLBACK_SEARCH_ICON = 'system-search-symbolic';
 const FILE_MANAGER_DESKTOP_APP_ID = 'org.gnome.Nautilus.desktop';
 const ATTRIBUTE_METADATA_CUSTOM_ICON = 'metadata::custom-icon';
 const TRASH_URI = 'trash://';
@@ -1447,6 +1449,26 @@ class CategoryCompositeIcon extends St.Widget {
  * wenn auf das Category Icon geklickt wird.
  * Zeigt Apps aus der Benutzerkategorie (explizite App-Liste), alphabetisch sortiert.
  */
+/**
+ * The dock item of the given app on the main dock, looked up when it's needed:
+ * the items get replaced when the dash redisplays and the docks are rebuilt
+ * on monitor changes, so a kept reference may point to a destroyed item.
+ *
+ * @param {Shell.App} app
+ * @returns {Dash.DashItemContainer|null}
+ */
+function findMainDockItem(app) {
+    const dash = Docking.DockManager.getDefault().mainDock?.dash;
+    if (!app || !dash?._box)
+        return null;
+    return dash._box.get_children().find(actor =>
+        !actor.animatingOut && actor.child?._delegate?.app === app) ?? null;
+}
+
+// Die Panels, die das Dock gerade sichtbar halten: ein schließendes gibt es
+// erst frei, wenn kein anderes mehr offen ist
+const panelsHoldingDock = new Set();
+
 class CategoryPanel {
     constructor(sourceActor, categoryData, onClose) {
         this._sourceActor = sourceActor;
@@ -1521,6 +1543,12 @@ class CategoryPanel {
         this.actor.add_child(this._dashActor);
 
         Main.uiGroup.add_child(this.actor);
+
+        // The item goes away when the dash redisplays or the dock is rebuilt
+        sourceActor.connectObject('destroy', () => {
+            this._sourceActor = null;
+            this.close();
+        }, this.actor);
     }
 
     _buildGrid(mainDock) {
@@ -1609,13 +1637,32 @@ class CategoryPanel {
         this._background.set_style(bgStyle ?? null);
     }
 
+    _setSourceTooltipSuppressed(suppressed) {
+        const app = this._sourceActor?.child?._delegate?.app;
+        if (app)
+            app._d2dPanelOpen = suppressed;
+
+        const label = this._sourceActor?.label;
+        if (suppressed && label) {
+            label.remove_all_transitions();
+            label.opacity = 0;
+            label.hide();
+        }
+    }
+
     open() {
         this.isOpen = true;
+
+        // Tooltip des Quell-Icons sofort (ohne Fade) weg und unterdrücken,
+        // solange das Panel offen ist – sonst blendet er über dem
+        // aufpoppenden Panel aus.
+        this._setSourceTooltipSuppressed(true);
 
         // Dock sichtbar halten solange Panel offen ist
         this._dash = Docking.DockManager.getDefault().mainDock?.dash;
         if (this._dash) {
             this._dash.requiresVisibility = true;
+            panelsHoldingDock.add(this);
             // Welle stehen lassen solange das Panel offen ist
             this._dash.holdMagnification();
         }
@@ -1799,12 +1846,11 @@ class CategoryPanel {
             return;
         this.isOpen = false;
 
-        // Dock wieder normal ausblenden lassen
-        if (this._dash) {
-            this._dash.requiresVisibility = false;
-            this._dash.releaseMagnification();
-            this._dash = null;
-        }
+        this._setSourceTooltipSuppressed(false);
+
+        // Dock und Welle bleiben, bis das Panel in seinem Icon verschwunden
+        // ist (destroy() gibt sie frei) – sonst fährt das Dock unter dem
+        // schrumpfenden Panel weg
 
         if (this._dockHidingId) {
             Docking.DockManager.getDefault().mainDock?.disconnect(this._dockHidingId);
@@ -1815,12 +1861,15 @@ class CategoryPanel {
             this._overlay = null;
         }
         this._onClose?.();
+        // Ohne Überschwingen zurück ins Icon, zum Ende hin ausgeblendet
+        this.actor?.remove_all_transitions();
         this.actor?.ease({
             scale_x: 0,
             scale_y: 0,
-            duration: 150,
-            mode: Clutter.AnimationMode.EASE_IN_BACK,
-            onComplete: () => this.destroy(),
+            opacity: 0,
+            duration: 180,
+            mode: Clutter.AnimationMode.EASE_IN_QUAD,
+            onStopped: () => this.destroy(),
         });
     }
 
@@ -1834,7 +1883,10 @@ class CategoryPanel {
             this._overlay = null;
         }
         if (this._dash) {
-            this._dash.requiresVisibility = false;
+            // Ein schon neu geöffnetes Panel hält das Dock weiter
+            panelsHoldingDock.delete(this);
+            if (!panelsHoldingDock.size)
+                this._dash.requiresVisibility = false;
             this._dash.releaseMagnification();
             this._dash = null;
         }
@@ -1917,11 +1969,7 @@ export class CategoryIcon {
         this._app._mi('open_new_window', () => {});
 
         // activate() → Panel öffnen/schließen
-        const self = this;
-        this._app._mi('activate', () => {
-            if (self._sourceActor)
-                self.togglePanel(self._sourceActor);
-        });
+        this._app._mi('activate', () => this.togglePanel());
     }
 
     getApp() {
@@ -1941,17 +1989,1453 @@ export class CategoryIcon {
      * Wird vom AppIcon aufgerufen wenn auf das Icon geklickt wird.
      * Öffnet/schließt das Panel über dem Dock.
      */
-    togglePanel(sourceActor) {
+    togglePanel() {
         if (this._panel) {
             this._panel.close();
             this._panel = null;
             return;
         }
 
+        const sourceActor = findMainDockItem(this._app);
+        if (!sourceActor)
+            return;
+
         this._panel = new CategoryPanel(sourceActor, this._config, () => {
             this._panel = null;
         });
         this._panel.open();
+    }
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── Search Icon ───────────────────────────────────────────────────────────────
+
+// The modes in which the shell lets the Super key through
+const OVERLAY_KEY_ACTION_MODES = Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW;
+
+// Two Super presses within this time (in ms) show all the apps, as in the
+// overview
+const DOUBLE_SUPER_TIME = 400;
+
+// Time to turn a page of all the apps, in ms
+const APPS_PAGE_TIME = 250;
+
+// Icons of all the apps placed between two frames
+const APPS_BUILD_CHUNK = 12;
+
+// Time spent building icons of all the apps ahead at a time, and the pause
+// between, in ms: short enough not to hold up a frame
+const APPS_PREBUILD_BUDGET = 4;
+const APPS_PREBUILD_INTERVAL = 20;
+
+// Time after the start (or a change of the dock's icon size) until the icons
+// of all the apps are built ahead, in ms
+const APPS_PREBUILD_DELAY = 2000;
+
+// Time for the search panel to follow the height of its content, in ms
+const SEARCH_RESIZE_TIME = 200;
+
+// Time the search panel waits before getting smaller, in ms: the results
+// of a search come in one after the other
+const SEARCH_SHRINK_DELAY = 300;
+
+// A text starting with this is a prompt for an application, not a search
+const SEARCH_PROMPT_PREFIX = '/c';
+
+// Width of the search panel and maximum height of its results, in logical
+// pixels
+const SEARCH_PANEL_WIDTH = 640;
+const SEARCH_RESULTS_HEIGHT = 420;
+
+/**
+ * The search results of the shell overview: same providers, same widgets.
+ * The shell never destroys its own view, so it leaves the handlers on the
+ * global objects connected: they must do nothing once our view is gone.
+ */
+const DockSearchResultsView = GObject.registerClass(
+class DockSearchResultsView extends Search.SearchResultsView {
+    _init() {
+        super._init();
+        this.connect('destroy', () => {
+            this._d2dDestroyed = true;
+            this._clearSearchTimeout();
+            this._cancellable.cancel();
+        });
+    }
+
+    _reloadRemoteProviders() {
+        if (!this._d2dDestroyed)
+            super._reloadRemoteProviders();
+    }
+
+    // The results shown as icons (the apps) get the size of the dock icons
+    // instead of the one of the overview
+    _ensureProviderDisplay(provider) {
+        const isNew = !provider.display;
+        super._ensureProviderDisplay(provider);
+
+        const {display} = provider;
+        if (!isNew || !(display instanceof Search.GridSearchResults))
+            return;
+
+        const addItem = display._addItem;
+        display._addItem = item => {
+            if (this.iconSize)
+                item.icon?.setIconSize?.(this.iconSize);
+            addItem.call(display, item);
+        };
+    }
+
+    // Results of a search still running when the view got destroyed
+    _updateResults(...args) {
+        if (!this._d2dDestroyed)
+            super._updateResults(...args);
+    }
+});
+
+/**
+ * Splits the search text into terms, like the shell search controller does.
+ *
+ * @param {string} searchString - the text of the search entry
+ */
+function getTermsForSearchString(searchString) {
+    searchString = searchString.trim();
+    return searchString === '' ? [] : searchString.split(/\s+/);
+}
+
+/**
+ * The apps the overview shows, by name, without those hidden from the
+ * search panel.
+ *
+ * @returns {Shell.App[]}
+ */
+function getAllApps() {
+    const appSystem = Shell.AppSystem.get_default();
+    const hidden = new Set(Docking.DockManager.settings.searchHiddenApps);
+    const seen = new Set();
+    return appSystem.get_installed()
+        .filter(info => info.should_show() && !hidden.has(info.get_id()))
+        .map(info => appSystem.lookup_app(info.get_id()))
+        .filter(app => {
+            if (!app || seen.has(app))
+                return false;
+            seen.add(app);
+            return true;
+        })
+        .sort((a, b) => a.get_name().localeCompare(b.get_name()));
+}
+
+/**
+ * The icons of all the apps for the search panel, kept from one panel to the
+ * next: building them is what takes time. They're built ahead, a few at a
+ * time while nothing happens, and only placed when the apps are shown.
+ */
+class AppsItemCache {
+    constructor() {
+        this._items = new Map();
+        // The icons built ahead wait here, on the stage but out of sight: so
+        // their style is set and their images are loaded already, instead of
+        // popping in one after the other when the panel first shows them
+        this._holder = new St.Widget({
+            opacity: 0,
+            reactive: false,
+            x: -10000,
+            y: -10000,
+        });
+        Main.layoutManager.uiGroup.insert_child_at_index(this._holder, 0);
+        // Taken down with the stage when the shell quits
+        this._holder.connect('destroy', () => (this._holder = null));
+        // Installed or removed apps: the next panel shows the new list, the
+        // icons of removed apps go
+        Shell.AppSystem.get_default().connectObject('installed-changed',
+            () => this._prune(), this);
+    }
+
+    // The icons are made for one dash at one icon size
+    _sync(dash) {
+        if (dash === this._dash && dash.iconSize === this._iconSize)
+            return;
+        this.clear();
+        this._dash = dash;
+        this._iconSize = dash.iconSize;
+    }
+
+    get(dash, app) {
+        this._sync(dash);
+        let item = this._items.get(app);
+        if (!item) {
+            item = dash.createPanelItem(app);
+            item.connect('destroy', () => {
+                item._d2dDestroyed = true;
+                if (this._items.get(app) === item)
+                    this._items.delete(app);
+            });
+            this._items.set(app, item);
+        }
+        return item;
+    }
+
+    has(dash, app) {
+        return dash === this._dash && dash.iconSize === this._iconSize &&
+            this._items.has(app);
+    }
+
+    /**
+     * Builds the icons not built yet, a couple at a time with pauses, so
+     * no frame is held up.
+     *
+     * @param {object} dash - The dash the icons are made for
+     * @param {Shell.App[]} apps - The apps to build the icons of
+     */
+    prebuild(dash, apps) {
+        this.stopPrebuild();
+        this._sync(dash);
+        const missing = apps.filter(app => !this.has(dash, app));
+        if (!missing.length)
+            return;
+        this._prebuildId = GLib.timeout_add(GLib.PRIORITY_LOW, APPS_PREBUILD_INTERVAL, () => {
+            const end = GLib.get_monotonic_time() + APPS_PREBUILD_BUDGET * 1000;
+            while (missing.length && GLib.get_monotonic_time() < end) {
+                const item = this.get(dash, missing.shift());
+                if (!item.get_parent())
+                    this._holder?.add_child(item);
+            }
+            if (missing.length)
+                return GLib.SOURCE_CONTINUE;
+            this._prebuildId = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    stopPrebuild() {
+        if (this._prebuildId) {
+            GLib.source_remove(this._prebuildId);
+            this._prebuildId = 0;
+        }
+    }
+
+    /**
+     * Takes the icons back from a panel going away, to keep them. Those a
+     * newer panel took over already stay there.
+     *
+     * @param {Array} items - The icons the panel shows
+     * @param {Clutter.Actor} owner - The panel
+     */
+    release(items, owner) {
+        for (const item of items) {
+            if (!item || item._d2dDestroyed || !owner.contains(item))
+                continue;
+            item.hideLabel?.();
+            item.get_parent()?.remove_child(item);
+            this._holder?.add_child(item);
+        }
+    }
+
+    // Removed apps lose their icons. An app whose .desktop file changed may
+    // also have a new Shell.App by now: the icon of the old one goes, the
+    // others show the icon their app has now.
+    _prune() {
+        const appSystem = Shell.AppSystem.get_default();
+        for (const [app, item] of [...this._items]) {
+            if (appSystem.lookup_app(app.get_id()) !== app) {
+                this._items.delete(app);
+                item.destroy();
+            } else {
+                AppIcons.refreshIconIfChanged(item.child);
+            }
+        }
+    }
+
+    /**
+     * Makes the icons made from an icon file again, once it changed
+     *
+     * @param {string} path - The path of the icon file
+     */
+    refreshIconsOfFile(path) {
+        for (const item of this._items.values())
+            AppIcons.refreshIconIfChanged(item.child, path);
+    }
+
+    clear() {
+        this.stopPrebuild();
+        const items = [...this._items.values()];
+        this._items.clear();
+        items.forEach(item => item.destroy());
+    }
+
+    destroy() {
+        this.clear();
+        Shell.AppSystem.get_default().disconnectObject(this);
+        this._holder?.destroy();
+    }
+}
+
+/**
+ * A panel growing out of the search icon, holding a search entry and (once
+ * something is typed) the results of the standard GNOME search.
+ */
+class SearchPanel extends CategoryPanel {
+    constructor(sourceActor, onClose, appsCache) {
+        super(sourceActor, null, onClose);
+        this._appsCache = appsCache;
+        // An app hidden from here, as from the menu of its icon, goes at once
+        this._hiddenAppsId = Docking.DockManager.settings.connect(
+            'changed::search-hidden-apps', () => this._rebuildAppsView());
+    }
+
+    // The application taking prompts, if it is installed
+    _getPromptAppInfo() {
+        const id = Docking.DockManager.settings.searchPromptApp;
+        return id ? Shell.AppSystem.get_default().lookup_app(id)?.get_app_info() ?? null : null;
+    }
+
+    /**
+     * The prompt in the text of the entry: null unless the text starts with
+     * the prompt prefix, on its own or followed by a blank.
+     *
+     * @param {string} text - the text of the search entry
+     */
+    _getPrompt(text) {
+        if (!text.startsWith(SEARCH_PROMPT_PREFIX))
+            return null;
+        const rest = text.slice(SEARCH_PROMPT_PREFIX.length);
+        if (rest !== '' && !/^\s/.test(rest))
+            return null;
+        return this._getPromptAppInfo() ? rest.trim() : null;
+    }
+
+    // In prompt mode the icon of the entry is the icon of the application
+    // getting the prompt
+    _setPromptMode(promptMode) {
+        if (!!this._promptMode === promptMode)
+            return;
+        this._promptMode = promptMode;
+
+        const gicon = promptMode ? this._getPromptAppInfo()?.get_icon() ?? null : null;
+        this._entry.set_primary_icon(new St.Icon({
+            style_class: 'search-entry-icon',
+            ...gicon ? {gicon} : {icon_name: 'edit-find-symbolic'},
+        }));
+    }
+
+    // Launches the application with the prompt, as the dock would launch
+    // it: the command of its desktop file plus the prompt option
+    _launchPrompt(prompt) {
+        const appInfo = this._getPromptAppInfo();
+        if (!appInfo)
+            return;
+
+        try {
+            const [, argv] = GLib.shell_parse_argv(appInfo.get_commandline());
+            const args = argv.filter(arg => !/^%[a-zA-Z]$/.test(arg));
+            if (prompt)
+                args.push(`--prompt=${prompt}`);
+            // A % starts a field code in a command line
+            const commandline = args.map(arg =>
+                GLib.shell_quote(arg).replaceAll('%', '%%')).join(' ');
+            const launcher = Gio.AppInfo.create_from_commandline(commandline,
+                appInfo.get_name(), Gio.AppInfoCreateFlags.NONE);
+            launcher.launch([], global.create_app_launch_context(0, -1));
+        } catch (e) {
+            logError(e, `Failed to launch ${appInfo.get_id()} with a prompt`);
+        }
+    }
+
+    // Called by the parent constructor to fill the panel
+    _buildGrid() {
+        const monitor = Main.layoutManager.findMonitorForActor(this._sourceActor) ??
+            Main.layoutManager.primaryMonitor;
+        const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
+        const width = Math.min(SEARCH_PANEL_WIDTH,
+            Math.floor((monitor.width - 64) / scaleFactor));
+        const height = Math.min(SEARCH_RESULTS_HEIGHT,
+            Math.floor((monitor.height - 240) / scaleFactor));
+
+        this._content = new St.BoxLayout({
+            style_class: 'd2d-search-panel',
+            style: `width: ${width}px;`,
+            vertical: true,
+        });
+
+        this._entry = new St.Entry({
+            style_class: 'search-entry d2d-search-entry',
+            // Translated by the shell, as in the overview
+            hint_text: _('Type to search'),
+            track_hover: true,
+            can_focus: true,
+            x_expand: true,
+        });
+        this._entry.set_primary_icon(new St.Icon({
+            style_class: 'search-entry-icon',
+            icon_name: 'edit-find-symbolic',
+        }));
+        this._clearIcon = new St.Icon({
+            style_class: 'search-entry-icon',
+            icon_name: 'edit-clear-symbolic',
+        });
+        this._entry.connect('secondary-icon-clicked', () => this._entry.set_text(''));
+
+        this._results = new DockSearchResultsView();
+        this._results.iconSize = this._iconSize;
+        // As high as its content, up to a limit: beyond that it scrolls
+        this._results.set_style(`max-height: ${height}px;`);
+        this._results.hide();
+        this._resultsHeight = height;
+        this._panelWidth = width;
+
+        this._text = this._entry.clutter_text;
+        this._text.connect('text-changed', () => this._onTextChanged());
+        this._text.connect('key-press-event', (_actor, event) => this._onKeyPress(event));
+        this._text.connect('key-focus-in', () => this._results.highlightDefault(true));
+
+        this._content.add_child(this._entry);
+        this._content.add_child(this._results);
+
+        // The content always has its own height; the window around it
+        // follows that height smoothly instead of jumping, as when results
+        // come in or the apps show up
+        this._sizer = new St.Widget({
+            layout_manager: new Clutter.FixedLayout(),
+            clip_to_allocation: true,
+        });
+        this._sizer.add_child(this._content);
+        this._boxContainer.add_child(this._sizer);
+        this._content.connect('notify::allocation', () => this._followContentHeight());
+
+        // The panel follows the height of the results, staying on the icon
+        this.actor.connect('notify::allocation', () => {
+            if (this.isOpen)
+                this._reposition();
+        });
+
+        // Escape closes the panel also when a result has the key focus
+        this.actor.connect('key-press-event', (_actor, event) => {
+            if (event.get_key_symbol() !== Clutter.KEY_Escape)
+                return Clutter.EVENT_PROPAGATE;
+            this.close();
+            return Clutter.EVENT_STOP;
+        });
+
+        // While the panel is modal, the clicks outside of it land here too
+        this.actor.connect('button-press-event', (_actor, event) => {
+            const [x, y] = event.get_coords();
+            const [ok, localX, localY] = this.actor.transform_stage_point(x, y);
+            if (ok && localX >= 0 && localX <= this.actor.width &&
+                localY >= 0 && localY <= this.actor.height)
+                return Clutter.EVENT_PROPAGATE;
+            this.close();
+            return Clutter.EVENT_STOP;
+        });
+    }
+
+    _followContentHeight() {
+        const height = this._content.height;
+        if (!this.isOpen || !this._shown)
+            return;
+
+        // Smaller: maybe only for a moment, as between the apps and the
+        // results coming in. The panel waits, not to shrink and grow again.
+        if (height < this._sizerTarget) {
+            if (!this._shrinkId) {
+                this._shrinkId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SEARCH_SHRINK_DELAY, () => {
+                    this._shrinkId = 0;
+                    this._resizeTo(this._content.height);
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+            return;
+        }
+
+        this._stopShrink();
+        this._resizeTo(height);
+    }
+
+    _resizeTo(height) {
+        if (!this.isOpen || height === this._sizerTarget)
+            return;
+        this._sizerTarget = height;
+
+        // Not animated: the size is followed at once
+        if (!St.Settings.get().enable_animations) {
+            this._sizer.remove_transition('height');
+            this._sizer.set_height(-1);
+            return;
+        }
+
+        // From the height it has now, also in the middle of a change
+        if (!this._sizer.get_transition('height'))
+            this._sizer.set_height(this._sizer.height);
+        this._sizer.ease({
+            height,
+            duration: SEARCH_RESIZE_TIME,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        });
+    }
+
+    _stopShrink() {
+        if (this._shrinkId) {
+            GLib.source_remove(this._shrinkId);
+            this._shrinkId = 0;
+        }
+    }
+
+    _onTextChanged() {
+        const text = this._entry.get_text();
+        const promptMode = this._getPrompt(text) !== null;
+        const terms = promptMode ? [] : getTermsForSearchString(text);
+        const searching = terms.length > 0;
+
+        this._setPromptMode(promptMode);
+        this._results.setTerms(terms);
+        this._entry.set_secondary_icon(text !== '' ? this._clearIcon : null);
+
+        this._syncViews();
+    }
+
+    // The results while searching; else, in the apps mode, all the apps
+    _syncViews() {
+        const text = this._entry.get_text();
+        const promptMode = this._getPrompt(text) !== null;
+        const searching = !promptMode && getTermsForSearchString(text).length > 0;
+        const showApps = !!this._appsMode && !searching && !promptMode;
+
+        const changed = this._results.visible !== searching ||
+            (this._appsView?.visible ?? false) !== showApps;
+        this._results.visible = searching;
+        if (this._appsView) {
+            this._appsView.visible = showApps;
+            this._appsDots.visible = showApps && this._appsPageCount > 1;
+        }
+        if (changed)
+            this._reposition();
+    }
+
+    /**
+     * Switches to the apps mode: below the entry all the apps are shown,
+     * as in the overview after a second Super. Typing searches as before.
+     */
+    showApps() {
+        if (this._appsMode || !this.isOpen)
+            return;
+        this._appsMode = true;
+        this._ensureAppsView();
+        this._syncViews();
+    }
+
+    _getAllApps() {
+        return getAllApps();
+    }
+
+    // An icon of all the apps, launched or dragged to the dock from here
+    _createAppsItem(dash, app) {
+        const item = this._appsCache.get(dash, app);
+        item.show(false);
+        // No margins: the dock gives its icons some, but not the first and
+        // last one, so measured alone an icon would be narrower than in the
+        // grid and the last column would reach past the page
+        item.set_style('transition-duration: 0ms; margin: 0;');
+        // In the rows of a page from the top, also on a page not full
+        item.x_expand = false;
+        item.y_expand = false;
+        const appIcon = item.child;
+        if (!appIcon)
+            return item;
+
+        // Its menu offers to hide it from here
+        appIcon._d2dInAppsPanel = true;
+        appIcon.set_style('transition-duration: 0ms;');
+        appIcon.connectObject(
+            'clicked', () => this.close(),
+            // Moving there with the keyboard: its name shown, its page too
+            'key-focus-in', () => {
+                if (!this.isOpen)
+                    return;
+                // On another page the name follows once the page is there
+                const page = Math.floor(this._appsItems.indexOf(item) / this._appsPerPage);
+                if (page === this._appsPage) {
+                    item.showLabel();
+                    return;
+                }
+                this._goToAppsPage(page, true, () => {
+                    if (appIcon.has_key_focus())
+                        item.showLabel();
+                });
+            },
+            'key-focus-out', () => item.hideLabel(),
+            this.actor);
+
+        // Dragged to the dock: the panel steps aside meanwhile
+        appIcon._draggable?.connectObject(
+            'drag-begin', () => {
+                this._releaseModal();
+                this.actor.hide();
+                this._overlay?.hide();
+            },
+            'drag-end', () => {
+                this.actor.show();
+                this.close();
+            },
+            this.actor);
+
+        return item;
+    }
+
+    _ensureAppsView() {
+        if (this._appsView)
+            return;
+
+        const dash = Docking.DockManager.getDefault().mainDock?.dash;
+        if (!dash)
+            return;
+
+        const apps = this._getAllApps();
+        if (!apps.length)
+            return;
+        // Built a few at a time, see below: not built yet is undefined
+        this._appsItems = new Array(apps.length);
+
+        // The pages side by side in a strip, moved along in a window as
+        // large as a page
+        this._appsView = new St.Widget({
+            style_class: 'd2d-search-apps',
+            layout_manager: new Clutter.BinLayout(),
+            clip_to_allocation: true,
+            reactive: true,
+            x_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        this._appsStrip = new St.BoxLayout({vertical: false});
+        this._appsView.add_child(this._appsStrip);
+        this._content.add_child(this._appsView);
+
+        // As many icons in a page as fit the panel width and the height of
+        // the results, measured on the first ones: they all have the size
+        // of the dock icons. Every cell gets that size, so no icon reaches
+        // into the next page.
+        const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
+        const measureBox = new St.BoxLayout({vertical: false, opacity: 0});
+        this._appsStrip.add_child(measureBox);
+        let itemWidth = 1, itemHeight = 1;
+        const firstItems = apps.slice(0, APPS_BUILD_CHUNK).map(app => {
+            const item = this._createAppsItem(dash, app);
+            item.get_parent()?.remove_child(item);
+            // Kept from an earlier panel, it still has the size of its cell
+            item.set_size(-1, -1);
+            measureBox.add_child(item);
+            const [, , width, height] = item.get_preferred_size();
+            itemWidth = Math.max(itemWidth, Math.ceil(width));
+            itemHeight = Math.max(itemHeight, Math.ceil(height));
+            measureBox.remove_child(item);
+            return item;
+        });
+        measureBox.destroy();
+        const columns = Math.max(1, Math.floor((this._panelWidth - 16) * scaleFactor / itemWidth));
+        const rows = Math.max(1, Math.floor(this._resultsHeight * scaleFactor / itemHeight));
+        this._appsColumns = columns;
+        this._appsPerPage = columns * rows;
+        this._appsPageWidth = columns * itemWidth;
+        this._appsCellSize = [itemWidth, itemHeight];
+
+        // The pages get their final size right away: the panel doesn't
+        // change while they fill
+        this._appsLayouts = [];
+        const pageCount = Math.ceil(apps.length / this._appsPerPage);
+        for (let p = 0; p < pageCount; p++) {
+            const layout = new Clutter.GridLayout();
+            // Nothing of a page shows on the next one
+            this._appsStrip.add_child(new St.Widget({
+                layout_manager: layout,
+                width: this._appsPageWidth,
+                height: rows * itemHeight,
+                clip_to_allocation: true,
+            }));
+            this._appsLayouts.push(layout);
+        }
+        this._appsView.set_size(this._appsPageWidth, rows * itemHeight);
+
+        firstItems.forEach((item, index) => this._placeAppsItem(item, index));
+
+        // The first page, the one seen, is filled at once. The other pages
+        // follow between two frames: those built ahead already (usually all
+        // of them) in one go, as placing them is quick; icons not built yet
+        // a few at a time, building many at once stalls the shell.
+        let next = firstItems.length;
+        const firstPageEnd = Math.min(this._appsPerPage, apps.length);
+        for (; next < firstPageEnd; next++)
+            this._placeAppsItem(this._createAppsItem(dash, apps[next]), next);
+        if (next < apps.length) {
+            this._appsBuildId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                let built = 0;
+                for (; next < apps.length && built < APPS_BUILD_CHUNK; next++) {
+                    if (!this._appsCache.has(dash, apps[next]))
+                        built++;
+                    this._placeAppsItem(this._createAppsItem(dash, apps[next]), next);
+                }
+                if (next < apps.length)
+                    return GLib.SOURCE_CONTINUE;
+                this._appsBuildId = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+
+        // A dot for each page, the current one marked: a click turns there
+        this._appsDots = new St.BoxLayout({
+            style_class: 'd2d-search-apps-dots',
+            x_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        if (pageCount > 1) {
+            for (let p = 0; p < pageCount; p++) {
+                const dot = new St.Button({
+                    style_class: 'd2d-search-apps-dot',
+                    can_focus: false,
+                    toggle_mode: false,
+                    child: new St.Widget({style_class: 'd2d-search-apps-dot-mark'}),
+                });
+                dot.connect('clicked', () => this._goToAppsPage(p));
+                this._appsDots.add_child(dot);
+            }
+        }
+        this._content.add_child(this._appsDots);
+
+        this._appsPage = -1;
+        this._goToAppsPage(0, false);
+
+        // Wheel and touchpad turn the pages
+        this._appsScrollDelta = 0;
+        this._appsView.connect('scroll-event', (_actor, event) =>
+            this._onAppsScroll(event));
+
+        // The focused icon doesn't pass the keys on: take them before it.
+        // Once only: the view is built again when apps are hidden.
+        if (this._appsKeysConnected)
+            return;
+        this._appsKeysConnected = true;
+        this.actor.connect('captured-event', (_actor, event) => {
+            if (event.type() !== Clutter.EventType.KEY_PRESS ||
+                !this._appsView?.visible ||
+                !this._appsView.contains(global.stage.get_key_focus()))
+                return Clutter.EVENT_PROPAGATE;
+            return this._onAppsKeyPress(event);
+        });
+    }
+
+    _placeAppsItem(item, index) {
+        // Possibly still in a panel shrinking away
+        item.get_parent()?.remove_child(item);
+        this._appsItems[index] = item;
+        item.set_size(...this._appsCellSize);
+        const i = index % this._appsPerPage;
+        this._appsLayouts[Math.floor(index / this._appsPerPage)].attach(item,
+            i % this._appsColumns, Math.floor(i / this._appsColumns), 1, 1);
+
+        // Its name over the panel, as for the dock icons
+        if (item.label?.get_parent() === Main.uiGroup)
+            Main.uiGroup.set_child_above_sibling(item.label, this.actor);
+    }
+
+    /**
+     * Builds the apps again, as when one is hidden from here: on the page
+     * shown before, or the last one if that is gone.
+     */
+    _rebuildAppsView() {
+        if (!this._appsView || !this.isOpen)
+            return;
+        const page = this._appsPage;
+        this._stopAppsBuild();
+        this._appsCache.release(this._appsItems, this.actor);
+        this._appsItems = null;
+        this._appsView.destroy();
+        this._appsView = null;
+        this._appsStrip = null;
+        this._appsDots.destroy();
+        this._appsDots = null;
+
+        this._ensureAppsView();
+        if (this._appsView && page > 0)
+            this._goToAppsPage(page, false);
+        this._syncViews();
+        this._reposition();
+    }
+
+    _stopAppsBuild() {
+        if (this._appsBuildId) {
+            GLib.source_remove(this._appsBuildId);
+            this._appsBuildId = 0;
+        }
+    }
+
+    get _appsPageCount() {
+        return this._appsStrip?.get_n_children() ?? 0;
+    }
+
+    _goToAppsPage(page, animate = true, onDone = null) {
+        page = Math.max(0, Math.min(page, this._appsPageCount - 1));
+        if (page === this._appsPage) {
+            onDone?.();
+            return;
+        }
+        this._appsPage = page;
+
+        this._appsDots.get_children().forEach((dot, p) => {
+            if (p === page)
+                dot.add_style_pseudo_class('checked');
+            else
+                dot.remove_style_pseudo_class('checked');
+        });
+
+        // The focus stays on the page shown
+        const focus = global.stage.get_key_focus();
+        const focusIndex = this._appsItems.findIndex(item => item?.child === focus);
+        if (focusIndex >= 0 && Math.floor(focusIndex / this._appsPerPage) !== page)
+            this._focusAppsItem(page * this._appsPerPage);
+
+        this._appsStrip.ease({
+            translation_x: -page * this._appsPageWidth,
+            duration: animate && St.Settings.get().enable_animations ? APPS_PAGE_TIME : 0,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: () => onDone?.(),
+        });
+    }
+
+    _focusAppsItem(index) {
+        this._appsItems[index]?.child?.grab_key_focus();
+    }
+
+    _onAppsScroll(event) {
+        let delta = 0;
+        switch (event.get_scroll_direction()) {
+        case Clutter.ScrollDirection.UP:
+        case Clutter.ScrollDirection.LEFT:
+            delta = -1;
+            break;
+        case Clutter.ScrollDirection.DOWN:
+        case Clutter.ScrollDirection.RIGHT:
+            delta = 1;
+            break;
+        case Clutter.ScrollDirection.SMOOTH: {
+            // A touchpad: a page for a good push, not for every bit
+            const [dx, dy] = event.get_scroll_delta();
+            this._appsScrollDelta += Math.abs(dx) > Math.abs(dy) ? dx : dy;
+            if (Math.abs(this._appsScrollDelta) < 1.5)
+                return Clutter.EVENT_STOP;
+            delta = Math.sign(this._appsScrollDelta);
+            this._appsScrollDelta = 0;
+            break;
+        }
+        }
+
+        // One page at a time, not while it's still turning
+        if (delta && !this._appsStrip.get_transition('translation-x'))
+            this._goToAppsPage(this._appsPage + delta);
+        return Clutter.EVENT_STOP;
+    }
+
+    _onAppsKeyPress(event) {
+        const symbol = event.get_key_symbol();
+        const focus = global.stage.get_key_focus();
+        const index = this._appsItems.findIndex(item => item?.child === focus);
+        const count = this._appsItems.length;
+        const columns = this._appsColumns;
+        const perPage = this._appsPerPage;
+        const pageStart = Math.floor(index / perPage) * perPage;
+        const rtl = this.actor.get_text_direction() === Clutter.TextDirection.RTL;
+
+        let target = null;
+        switch (symbol) {
+        case Clutter.KEY_Right:
+            target = index + (rtl ? -1 : 1);
+            break;
+        case Clutter.KEY_Left:
+            target = index + (rtl ? 1 : -1);
+            break;
+        case Clutter.KEY_Tab:
+            target = index + 1;
+            break;
+        case Clutter.KEY_ISO_Left_Tab:
+            target = index - 1;
+            break;
+        case Clutter.KEY_Down:
+            // Not past the last row of the page
+            if (index + columns < Math.min(pageStart + perPage, count))
+                target = index + columns;
+            else
+                return Clutter.EVENT_STOP;
+            break;
+        case Clutter.KEY_Up:
+            target = index - columns;
+            // Up out of the first row goes back to the entry
+            if (target < pageStart) {
+                this._entry.grab_key_focus();
+                return Clutter.EVENT_STOP;
+            }
+            break;
+        case Clutter.KEY_Page_Down:
+            this._goToAppsPage(this._appsPage + 1);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Page_Up:
+            this._goToAppsPage(this._appsPage - 1);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Home:
+            target = 0;
+            break;
+        case Clutter.KEY_End:
+            target = count - 1;
+            break;
+        }
+
+        if (target !== null) {
+            if (target < 0 && symbol === Clutter.KEY_ISO_Left_Tab)
+                this._entry.grab_key_focus();
+            else if (target >= 0 && target < count)
+                this._focusAppsItem(target);
+            return Clutter.EVENT_STOP;
+        }
+
+        // Typing on an icon searches, as in the overview
+        const unicode = Clutter.keysym_to_unicode(symbol);
+        if (unicode && !(event.get_state() & (Clutter.ModifierType.CONTROL_MASK |
+            Clutter.ModifierType.MOD1_MASK))) {
+            const char = String.fromCodePoint(unicode);
+            if (char.trim() !== '') {
+                this._entry.grab_key_focus();
+                this._text.insert_text(char, -1);
+                return Clutter.EVENT_STOP;
+            }
+        }
+
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _onKeyPress(event) {
+        const symbol = event.get_key_symbol();
+
+        if (symbol === Clutter.KEY_Escape) {
+            if (this._entry.get_text() === '')
+                this.close();
+            else
+                this._entry.set_text('');
+            return Clutter.EVENT_STOP;
+        }
+
+        const prompt = this._getPrompt(this._entry.get_text());
+        if (prompt !== null) {
+            if (symbol !== Clutter.KEY_Return && symbol !== Clutter.KEY_KP_Enter)
+                return Clutter.EVENT_PROPAGATE;
+            this._launchPrompt(prompt);
+            this.close();
+            return Clutter.EVENT_STOP;
+        }
+
+        if (this._appsView?.visible) {
+            if (symbol !== Clutter.KEY_Down && symbol !== Clutter.KEY_Tab)
+                return Clutter.EVENT_PROPAGATE;
+            this._focusAppsItem(this._appsPage * this._appsPerPage);
+            return Clutter.EVENT_STOP;
+        }
+
+        if (!this._results.visible)
+            return Clutter.EVENT_PROPAGATE;
+
+        const rtl = this._entry.get_text_direction() === Clutter.TextDirection.RTL;
+        const arrowNext = rtl ? Clutter.KEY_Left : Clutter.KEY_Right;
+
+        switch (symbol) {
+        case Clutter.KEY_Tab:
+            this._results.navigateFocus(St.DirectionType.TAB_FORWARD);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_ISO_Left_Tab:
+            this._results.navigateFocus(St.DirectionType.TAB_BACKWARD);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Down:
+            this._results.navigateFocus(St.DirectionType.DOWN);
+            return Clutter.EVENT_STOP;
+        case arrowNext:
+            if (this._text.cursor_position !== -1)
+                return Clutter.EVENT_PROPAGATE;
+            this._results.navigateFocus(
+                rtl ? St.DirectionType.LEFT : St.DirectionType.RIGHT);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Return:
+        case Clutter.KEY_KP_Enter:
+            this._results.activateDefault();
+            return Clutter.EVENT_STOP;
+        }
+
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _syncTheme() {
+        super._syncTheme();
+
+        // The dock keeps a margin to the screen edge and pads its icons
+        // along the dock: the panel has its own, even padding instead
+        const style = this._background.get_style() ?? '';
+        this._background.set_style(`${style} margin: 0;`);
+        this._dashContainer.set_style('padding: 0;');
+    }
+
+    _reposition() {
+        if (!this.actor || !this._sourceActor)
+            return;
+
+        // The panel grows and shrinks with its results: undo the size the
+        // parent class freezes while opening
+        this.actor.set_size(-1, -1);
+        super._reposition();
+
+        const monitor = Main.layoutManager.findMonitorForActor(this._sourceActor);
+        if (!monitor)
+            return;
+        const workArea = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
+        const [, , width, height] = this.actor.get_preferred_size();
+        const gap = 6;
+        let [x, y] = this.actor.get_position();
+
+        if (this._position === St.Side.LEFT || this._position === St.Side.RIGHT) {
+            // With its results the panel is large: along the dock it stays
+            // inside the work area, not to cover the top bar
+            y = Math.max(workArea.y + gap,
+                Math.min(y, workArea.y + workArea.height - height - gap));
+        } else {
+            // On a horizontal dock the panel starts at the icon and sits
+            // right on it, as it is drawn: magnified and moved by the wave.
+            // An icon just created (as when the mode changes) has no place
+            // yet: the panel then stays at the one of the previous icon.
+            const baseIcon = this._sourceActor.child?.icon;
+            const icon = baseIcon?.icon ?? baseIcon ?? this._sourceActor;
+            const iconBox = [...icon.get_transformed_position(),
+                ...icon.get_transformed_size()];
+            if (icon.has_allocation() && iconBox.every(Number.isFinite) &&
+                iconBox[2] > 0 && iconBox[3] > 0)
+                this._iconBox = iconBox;
+            if (!this._iconBox)
+                return;
+            const [iconX, iconY, iconWidth, iconHeight] = this._iconBox;
+
+            // As the last icon of the dock, it ends at the icon instead
+            const rtl = this.actor.get_text_direction() === Clutter.TextDirection.RTL;
+            const atEnd = Docking.DockManager.settings.searchPosition === 'end';
+
+            x = rtl !== atEnd ? iconX + iconWidth - width : iconX;
+            y = this._position === St.Side.TOP
+                ? iconY + iconHeight + gap
+                : iconY - height - gap;
+            x = Math.max(workArea.x + gap,
+                Math.min(x, workArea.x + workArea.width - width - gap));
+        }
+        this.actor.set_position(Math.round(x), Math.round(y));
+    }
+
+    open() {
+        super.open();
+
+        // Once grown out of the icon, the panel is painted directly: kept
+        // offscreen, all of it would be painted twice while its content
+        // moves (turning pages, changing its height)
+        const grownId = this.actor.connect('transitions-completed', () => {
+            this.actor.disconnect(grownId);
+            if (!this.isOpen)
+                return;
+            this._shown = true;
+            this._sizerTarget = this._content.height;
+            this.actor.offscreen_redirect = Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY;
+        });
+
+        // The entry gets the keyboard only while the shell holds a grab
+        const grab = Main.pushModal(this.actor, {actionMode: Shell.ActionMode.POPUP});
+        if (!(grab.get_seat_state() & Clutter.GrabState.KEYBOARD)) {
+            Main.popModal(grab);
+            this.close();
+            return;
+        }
+        this._grab = grab;
+
+        // In the popup mode of the grab, the shell lets no Super key through:
+        // allow it while the panel is open, so Super closes it again
+        Main.wm.allowKeybinding('overlay-key', OVERLAY_KEY_ACTION_MODES |
+            Shell.ActionMode.POPUP);
+
+        // The search results leave the overview once activated, via toggle()
+        // or hide(): with the panel open that means closing the panel.
+        // Not before the click opening the panel is done: the dock icon
+        // ends its own activation hiding the overview.
+        this._overviewInjectionsId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._overviewInjectionsId = 0;
+            this._overviewInjections = ['toggle', 'hide'].map(name => {
+                const descriptor = Object.getOwnPropertyDescriptor(Main.overview, name);
+                Main.overview[name] = () => this.close();
+                return {name, descriptor};
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+        this._overviewShowingId = Main.overview.connect('showing', () => this.close());
+
+        this._entry.grab_key_focus();
+    }
+
+    _releaseModal() {
+        Main.wm.allowKeybinding('overlay-key', OVERLAY_KEY_ACTION_MODES);
+
+        if (this._overviewShowingId) {
+            Main.overview.disconnect(this._overviewShowingId);
+            this._overviewShowingId = 0;
+        }
+
+        if (this._overviewInjectionsId) {
+            GLib.source_remove(this._overviewInjectionsId);
+            this._overviewInjectionsId = 0;
+        }
+
+        this._overviewInjections?.forEach(({name, descriptor}) => {
+            if (descriptor)
+                Object.defineProperty(Main.overview, name, descriptor);
+            else
+                delete Main.overview[name];
+        });
+        this._overviewInjections = null;
+
+        if (this._grab) {
+            Main.popModal(this._grab);
+            this._grab = null;
+        }
+    }
+
+    close() {
+        if (!this.isOpen)
+            return;
+
+        this._stopAppsBuild();
+        this._stopShrink();
+        this._releaseModal();
+        // Shrunk as one image again, as it grew
+        this._sizer.remove_transition('height');
+        this.actor.offscreen_redirect = Clutter.OffscreenRedirect.ALWAYS;
+        super.close();
+    }
+
+    destroy() {
+        if (this._hiddenAppsId) {
+            Docking.DockManager.settings.disconnect(this._hiddenAppsId);
+            this._hiddenAppsId = 0;
+        }
+        this._stopAppsBuild();
+        this._stopShrink();
+        this._releaseModal();
+        // The icons are kept for the next panel
+        if (this._appsItems)
+            this._appsCache.release(this._appsItems, this.actor);
+        super.destroy();
+    }
+}
+
+/**
+ * Keeps the Shell.App of the search icon: activating it opens a panel with
+ * a search entry using the standard GNOME search.
+ */
+export class SearchIcon {
+    constructor(settings) {
+        this._settings = settings;
+        this._iconChangedId = settings.connect('changed::search-icon', () => {
+            if (this._app)
+                this._app.appInfo.icon = this._createIcon();
+        });
+        this._takeOverlayKey();
+
+        // The icons of all the apps, built ahead right after the start and
+        // again whenever they no longer fit the dock (other dock, icon size)
+        this._appsCache = new AppsItemCache();
+        const dockManager = Docking.DockManager.getDefault();
+        this._docksReadyId = dockManager.connect('docks-ready', () => this._followDash());
+        Shell.AppSystem.get_default().connectObject('installed-changed',
+            () => this._schedulePrebuild(), this);
+        if (Main.layoutManager._startingUp) {
+            Main.layoutManager.connectObject('startup-complete',
+                () => this._followDash(), this);
+        } else {
+            this._followDash();
+        }
+    }
+
+    refreshIconsOfFile(path) {
+        this._appsCache.refreshIconsOfFile(path);
+    }
+
+    _followDash() {
+        const dash = Docking.DockManager.getDefault().mainDock?.dash;
+        if (dash !== this._prebuildDash) {
+            this._prebuildDash?.disconnectObject(this);
+            this._prebuildDash = dash;
+            dash?.connectObject(
+                'icon-size-changed', () => this._schedulePrebuild(),
+                'destroy', () => (this._prebuildDash = null),
+                this);
+        }
+        this._schedulePrebuild();
+    }
+
+    _schedulePrebuild() {
+        if (Main.layoutManager._startingUp)
+            return;
+        if (this._prebuildId)
+            GLib.source_remove(this._prebuildId);
+        this._prebuildId = GLib.timeout_add(GLib.PRIORITY_LOW, APPS_PREBUILD_DELAY, () => {
+            this._prebuildId = 0;
+            this._prebuildApps();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _prebuildApps() {
+        const dash = Docking.DockManager.getDefault().mainDock?.dash;
+        if (dash)
+            this._appsCache.prebuild(dash, getAllApps());
+    }
+
+    // The Super key opens the search panel instead of the overview: the
+    // shell's own handler is blocked while the search icon exists.
+    _takeOverlayKey() {
+        this._a11ySettings = new Gio.Settings({schema_id: 'org.gnome.desktop.a11y.keyboard'});
+        // The first handler is the shell's (the overview controls)
+        this._shellOverlayKeyId = GObject.signal_handler_find(
+            global.display, {signalId: 'overlay-key'}) || 0;
+        if (this._shellOverlayKeyId)
+            GObject.signal_handler_block(global.display, this._shellOverlayKeyId);
+        this._overlayKeyId = global.display.connect('overlay-key',
+            () => this._onOverlayKey());
+    }
+
+    _releaseOverlayKey() {
+        if (this._overlayKeyId) {
+            global.display.disconnect(this._overlayKeyId);
+            this._overlayKeyId = 0;
+        }
+        if (this._shellOverlayKeyId) {
+            if (GObject.signal_handler_is_connected(global.display, this._shellOverlayKeyId))
+                GObject.signal_handler_unblock(global.display, this._shellOverlayKeyId);
+            this._shellOverlayKeyId = 0;
+        }
+        this._a11ySettings = null;
+    }
+
+    _onOverlayKey() {
+        // As the shell: with sticky keys, Super is a modifier only
+        if (this._a11ySettings.get_boolean('stickykeys-enable'))
+            return;
+
+        // In the overview, Super closes it as usual
+        if (Main.overview.visible) {
+            Main.overview.toggle();
+            return;
+        }
+
+        // A second Super right after the first shows all the apps
+        const time = GLib.get_monotonic_time() / 1000;
+        const isDouble = time - (this._lastOverlayKeyTime ?? 0) < DOUBLE_SUPER_TIME;
+        this._lastOverlayKeyTime = time;
+        if (isDouble && (this._panel || this._pendingOpen)) {
+            // A third one closes the panel again
+            this._lastOverlayKeyTime = 0;
+            if (this._pendingOpen)
+                this._pendingOpen.apps = true;
+            else
+                this._panel.showApps();
+            return;
+        }
+
+        this._togglePanelFromKeyboard();
+    }
+
+    /**
+     * Opens the panel from the keyboard. The panel sits on the icon, so the
+     * icon is first brought to how it is with the pointer on it: a hidden
+     * dock is shown and the icon is magnified.
+     */
+    _togglePanelFromKeyboard() {
+        if (this._panel) {
+            this.togglePanel();
+            return;
+        }
+        if (this._pendingOpen) {
+            this._cancelPendingOpen(true);
+            return;
+        }
+
+        const dock = Docking.DockManager.getDefault().mainDock;
+        const item = findMainDockItem(this._app);
+        if (!dock || !item)
+            return;
+
+        const {dash} = dock;
+        const pending = {dock, shown: false, magnified: false, stateId: 0, timeoutId: 0};
+        this._pendingOpen = pending;
+
+        // Keep the dock and the magnified icon until the panel holds them
+        dash.requiresVisibility = true;
+        dash.holdMagnification();
+
+        const tryOpen = () => {
+            if (this._pendingOpen !== pending || !pending.shown || !pending.magnified)
+                return;
+            this.togglePanel();
+            if (pending.apps)
+                this._panel?.showApps();
+            this._cancelPendingOpen(true);
+        };
+
+        pending.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+            pending.timeoutId = 0;
+            if (this._pendingOpen === pending)
+                this._cancelPendingOpen(true);
+            return GLib.SOURCE_REMOVE;
+        });
+
+        if (dock.dockState === Docking.State.SHOWN) {
+            pending.shown = true;
+        } else {
+            pending.stateId = dock.connect('notify::dock-state', () => {
+                if (dock.dockState !== Docking.State.SHOWN)
+                    return;
+                pending.shown = true;
+                tryOpen();
+            });
+        }
+
+        dash.magnifyItem(item, () => {
+            pending.magnified = true;
+            tryOpen();
+        });
+    }
+
+    // Ends a pending opening; the open panel keeps the dock visible and
+    // the icon magnified, without it they're given back
+    _cancelPendingOpen(releaseDock) {
+        const pending = this._pendingOpen;
+        if (!pending)
+            return;
+        this._pendingOpen = null;
+
+        const {dock} = pending;
+        if (pending.stateId)
+            dock.disconnect(pending.stateId);
+        if (pending.timeoutId)
+            GLib.source_remove(pending.timeoutId);
+
+        dock.dash.releaseMagnification();
+        if (releaseDock && !this._panel)
+            dock.dash.requiresVisibility = false;
+    }
+
+    // The icon chosen in the settings, else the first standard search icon
+    // the theme has
+    _createIcon() {
+        const names = ['gnome-search-tool', 'system-search', 'edit-find',
+            FALLBACK_SEARCH_ICON];
+        const name = this._settings.get_string('search-icon').trim();
+        if (name)
+            names.unshift(name);
+        return Gio.ThemedIcon.new_from_names(names);
+    }
+
+    destroy() {
+        this._releaseOverlayKey();
+        this._cancelPendingOpen(true);
+        if (this._prebuildId) {
+            GLib.source_remove(this._prebuildId);
+            this._prebuildId = 0;
+        }
+        if (this._docksReadyId) {
+            Docking.DockManager.getDefault()?.disconnect(this._docksReadyId);
+            this._docksReadyId = 0;
+        }
+        Shell.AppSystem.get_default().disconnectObject(this);
+        Main.layoutManager.disconnectObject(this);
+        this._prebuildDash?.disconnectObject(this);
+        this._prebuildDash = null;
+        if (this._iconChangedId) {
+            this._settings.disconnect(this._iconChangedId);
+            this._iconChangedId = 0;
+        }
+        this._panel?.destroy();
+        this._panel = null;
+        this._appsCache.destroy();
+        this._app?.destroy();
+        this._app = null;
+    }
+
+    _ensureApp() {
+        if (this._app)
+            return;
+
+        const appInfo = new LocationAppInfo({
+            name: __('Search'),
+            icon: this._createIcon(),
+            cancellable: new Gio.Cancellable(),
+        });
+
+        this._app = makeLocationApp({
+            appInfo,
+            fallbackIconName: FALLBACK_SEARCH_ICON,
+        });
+
+        this._app._setDtdData({isSearch: true}, {getter: true, enumerable: true});
+        this._app._mi('can_open_new_window', () => false);
+        this._app._mi('open_new_window', () => {});
+        this._app._mi('activate', () => this._onActivate());
+    }
+
+    getApp() {
+        this._ensureApp();
+        return this._app;
+    }
+
+    /**
+     * A click on the icon: opens or closes the panel. With Shift it shows
+     * all the apps, as two Super presses do.
+     */
+    _onActivate() {
+        const event = Clutter.get_current_event();
+        const showApps = !!((event?.get_state() ?? 0) & Clutter.ModifierType.SHIFT_MASK);
+        if (!showApps) {
+            this.togglePanel();
+            return;
+        }
+
+        // In the overview, its own app grid
+        if (Main.overview.visible) {
+            Main.overview.showApps();
+            return;
+        }
+
+        this.togglePanel();
+        this._panel?.showApps();
+    }
+
+    /**
+     * Opens or closes the search panel. In the overview there is already
+     * a search entry, so that one gets the focus instead.
+     */
+    togglePanel() {
+        if (this._panel) {
+            this._panel.close();
+            this._panel = null;
+            return;
+        }
+
+        if (Main.overview.visible) {
+            Main.overview.focusSearch();
+            return;
+        }
+
+        const sourceActor = findMainDockItem(this._app);
+        if (!sourceActor)
+            return;
+
+        this._panel = new SearchPanel(sourceActor, () => {
+            this._panel = null;
+        }, this._appsCache);
+        this._panel.open();
+        this._prebuildApps();
     }
 }
 // ─────────────────────────────────────────────────────────────────────────────

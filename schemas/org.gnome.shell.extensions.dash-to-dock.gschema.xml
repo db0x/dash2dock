@@ -256,6 +256,31 @@
       <summary>Show favorites apps</summary>
       <description>Show or hide favorite applications icons in the dash</description>
     </key>
+    <key type="b" name="show-search">
+      <default>true</default>
+      <summary>Show search icon</summary>
+      <description>Show or hide the search icon at the start of the dash, opening a panel with a search entry</description>
+    </key>
+    <key type="s" name="search-position">
+      <default>'start'</default>
+      <summary>Position of the search icon</summary>
+      <description>Whether the search icon is the first (left or top) or the last (right or bottom) icon of the dash: 'start' or 'end'</description>
+    </key>
+    <key type="s" name="search-icon">
+      <default>'gnome-search-tool'</default>
+      <summary>Icon of the search icon</summary>
+      <description>Name of the themed icon used for the search icon, falling back to the standard search icons if the theme has none</description>
+    </key>
+    <key type="s" name="search-prompt-app">
+      <default>'vClaude.desktop'</default>
+      <summary>Application getting the prompts of the search panel</summary>
+      <description>Desktop file of the application launched with --prompt=TEXT when the text of the search panel starts with /c, instead of searching. Empty to disable it.</description>
+    </key>
+    <key type="as" name="search-hidden-apps">
+      <default>[]</default>
+      <summary>Applications hidden from the search panel</summary>
+      <description>Desktop file IDs of the applications not shown among all the apps of the search panel</description>
+    </key>
     <key type="b" name="show-trash">
       <default>true</default>
       <summary>Show trash can</summary>
@@ -654,6 +679,17 @@
       <default>true</default>
       <summary>Magnify the icons under the pointer</summary>
       <description>Enlarge the dock icons near the mouse pointer with a wave effect</description>
+    </key>
+    <key name="launch-haptic" type="b">
+      <default>true</default>
+      <summary>Haptic feedback on launch</summary>
+      <description>Play a vibration on the mouse via logitune, if installed, when launching an application from the dock with the mouse</description>
+    </key>
+    <key name="launch-haptic-pattern" type="i">
+      <range min="0" max="14"/>
+      <default>3</default>
+      <summary>Haptic pattern played on launch</summary>
+      <description>Vibration pattern passed to logitune haptic</description>
     </key>
     <key name="icon-magnification-scale" type="d">
       <range min="1.0" max="3.0"/>

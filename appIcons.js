@@ -29,6 +29,7 @@ import {
     AppIconIndicators,
     DBusMenuUtils,
     Docking,
+    IconFiles,
     Locations,
     Magnification,
     Theming,
@@ -73,6 +74,8 @@ const scrollAction = Object.freeze({
 
 // module "Dash" did not export DASH_ITEM_LABEL_SHOW_TIME, so let's define it.
 const DASH_ITEM_LABEL_SHOW_TIME = Dash.DASH_ITEM_LABEL_SHOW_TIME ?? 150;
+// Slightly slower than the shell's default (100 ms) so tooltips fade out gently.
+const DASH_ITEM_LABEL_HIDE_TIME = 150;
 
 let recentlyClickedAppLoopId = 0;
 let recentlyClickedApp = null;
@@ -746,6 +749,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
     }
 
     shouldShowTooltip() {
+        // No tooltip while the icon's category/search panel is open
+        if (this.app?._d2dPanelOpen)
+            return false;
+
         return super.shouldShowTooltip() && !this._previewMenu?.isOpen &&
             !Docking.DockManager.settings.hideTooltip;
     }
@@ -785,12 +792,17 @@ export const DockAbstractAppIcon = GObject.registerClass({
     // and slightly bounces before settling. The animation runs on a clone in
     // Main.uiGroup so it is not clipped by the dash scrollview.
     animateLaunch() {
+        // Category and search icons open a panel, they launch nothing
+        if (!this.app._categoryIconInstance && !this.app.isSearch)
+            Docking.DockManager.getDefault().playLaunchHaptic();
+
         if (this._launchBounceClone)
             return;
 
         // Category icons open their panel instead of launching anything,
         // with the magnification on they keep standing out as they are.
-        if (this.app._categoryIconInstance && Docking.DockManager.settings.iconMagnification)
+        if ((this.app._categoryIconInstance || this.app.isSearch) &&
+            Docking.DockManager.settings.iconMagnification)
             return;
 
         const iconActor = this.icon;
@@ -1166,6 +1178,12 @@ const DockLocationAppIcon = GObject.registerClass({
         if (app._categoryIconInstance) {
             this._setupCompositeIcon(app._categoryIconInstance);
             this.popupMenu = () => {};
+        } else if (app.isSearch) {
+            // Neither a menu nor a drag: the search icon stays where it is
+            this.popupMenu = () => {};
+            this._signalsHandler.add(this.app, 'notify::icon', () => this.icon.update());
+            if (this._draggable)
+                this._draggable.startDrag = () => {};
         } else {
             if (Docking.DockManager.settings.isolateLocations) {
                 const {windowTracker} = Docking.DockManager;
@@ -1408,6 +1426,19 @@ const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu {
                 }
             }
 
+            // In all the apps of the search panel: hidden from there,
+            // shown again from the preferences
+            if (this.sourceActor._d2dInAppsPanel) {
+                this._appendSeparator();
+                const item = this._appendMenuItem(__('Hide from Search Panel'));
+                item.connect('activate', () => {
+                    const {settings} = Docking.DockManager;
+                    const hidden = settings.get_strv('search-hidden-apps');
+                    if (!hidden.includes(app.get_id()))
+                        settings.set_strv('search-hidden-apps', [...hidden, app.get_id()]);
+                });
+            }
+
             if (Shell.AppSystem.get_default().lookup_app('org.gnome.Software.desktop') &&
                 this.sourceActor instanceof DockAppIcon &&
                 !this.sourceActor.getSnapName()) {
@@ -1464,6 +1495,12 @@ const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu {
         const dynamicSection = new PopupMenu.PopupMenuSection();
         this.addMenuItem(dynamicSection, i);
         this.emit('dynamic-section-changed', dynamicSection);
+
+        // dock settings
+        this._appendSeparator();
+        const settingsItem = this._appendMenuItem(__('Dock Settings'));
+        settingsItem.connect('activate', () =>
+            Docking.DockManager.extension.openPreferences());
 
         // quit menu
         this._appendSeparator();
@@ -1575,6 +1612,34 @@ function isWindowUrgent(w) {
 }
 
 /**
+ * Makes the icon of an app icon again when its app shows another icon by
+ * now (a changed .desktop file), or when the icon file it is made from
+ * changed. Icons not shown as a plain St.Icon, like the composite icon of
+ * a category, are always made again.
+ *
+ * @param {object} appIcon - A dock app icon (with .app and .icon)
+ * @param {string} [changedFile] - The path of an icon file that changed
+ */
+export function refreshIconIfChanged(appIcon, changedFile = null) {
+    const baseIcon = appIcon?.icon;
+    if (!baseIcon?.update)
+        return;
+    const shown = baseIcon.icon;
+    const gicon = appIcon.app?.get_icon?.();
+    if (shown instanceof St.Icon && gicon) {
+        // An icon file changed earlier shows its new content instead
+        const expected = Docking.DockManager.getDefault()?.iconFilesWatcher
+            ?.freshIcon(gicon) ?? gicon;
+        const unchanged = changedFile
+            ? !IconFiles.IconFilesWatcher.isFromFile(gicon, changedFile)
+            : shown.gicon === expected || !!shown.gicon?.equal(expected);
+        if (unchanged)
+            return;
+    }
+    baseIcon.update();
+}
+
+/**
  * Filter out unnecessary windows, for instance
  * nautilus desktop window.
  *
@@ -1601,7 +1666,7 @@ export function getInterestingWindows(windows, monitorIndex) {
         });
     }
 
-    return windows.filter(w => !w.skipTaskbar);
+    return windows.filter(w => !w.skipTaskbar && !Utils.isHiddenWindow(w));
 }
 
 /**
@@ -1686,6 +1751,10 @@ export const DockShowAppsIcon = GObject.registerClass({
 
     showLabel(...args) {
         itemShowLabel.call(this, ...args);
+    }
+
+    hideLabel(...args) {
+        itemHideLabel.call(this, ...args);
     }
 
     setForcedHighlight(...args) {
@@ -1787,6 +1856,11 @@ export function itemShowLabel() {
     if (!this._labelText || !this.label.get_stage())
         return;
 
+    // A pending show timeout must not bring the tooltip back while the
+    // icon's panel is open.
+    if (this.child?._delegate?.app?._d2dPanelOpen)
+        return;
+
     this.label.set_text(this._labelText);
     this.label.opacity = 0;
     this.label.show();
@@ -1799,6 +1873,24 @@ export function itemShowLabel() {
         opacity: 255,
         duration: DASH_ITEM_LABEL_SHOW_TIME,
         mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+    });
+    /* eslint-enable no-invalid-this */
+}
+
+/**
+ * This function is used for both DockShowAppsIcon and DockDashItemContainer
+ */
+export function itemHideLabel() {
+    /* eslint-disable no-invalid-this */
+    if (!this.label)
+        return;
+
+    this.label.remove_all_transitions();
+    this.label.ease({
+        opacity: 0,
+        duration: DASH_ITEM_LABEL_HIDE_TIME,
+        mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        onComplete: () => this.label.hide(),
     });
     /* eslint-enable no-invalid-this */
 }

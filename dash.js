@@ -36,6 +36,16 @@ import {
 const DASH_ANIMATION_TIME = Dash.DASH_ANIMATION_TIME ?? 200;
 const DASH_VISIBILITY_TIMEOUT = 3;
 
+// Login settling: autostart apps (tray apps, drop-down terminals, Electron
+// helpers …) often map a window for a moment at login and hide it again
+// right away. During the first seconds after the module was loaded (= the
+// login), a newly running app only gets an icon once it has kept running for
+// LOGIN_NEW_APP_DELAY_MS, so these short-lived apps never flash up in the
+// dock. Later on, running apps show up immediately as before.
+const LOGIN_PHASE_US = 20 * GLib.USEC_PER_SEC;
+const LOGIN_NEW_APP_DELAY_MS = 3000;
+const moduleLoaded = GLib.get_monotonic_time();
+
 const Labels = Object.freeze({
     SHOW_MOUNTS: Symbol('show-mounts'),
     FIRST_LAST_CHILD_WORKAROUND: Symbol('first-last-child-workaround'),
@@ -73,6 +83,10 @@ class DockDashItemContainer extends Dash.DashItemContainer {
 
     showLabel() {
         return AppIcons.itemShowLabel.call(this);
+    }
+
+    hideLabel() {
+        return AppIcons.itemHideLabel.call(this);
     }
 
     // we override the method show taken from:
@@ -329,6 +343,7 @@ export const DockDash = GObject.registerClass({
             () => {
                 AppFavorites.getAppFavorites().reload();
                 this._queueRedisplay();
+                this._refreshChangedIcons();
             },
         ], [
             AppFavorites.getAppFavorites(),
@@ -417,6 +432,15 @@ export const DockDash = GObject.registerClass({
         this._magnifier?.release();
     }
 
+    // Magnifies the icons as with the pointer on the given item, then calls
+    // onDone (right away when there is no magnification)
+    magnifyItem(item, onDone) {
+        if (this._magnifier)
+            this._magnifier.magnifyItem(item, onDone);
+        else
+            onDone();
+    }
+
     _onDestroy() {
         this._magnifier?.destroy();
         delete this._magnifier;
@@ -436,6 +460,49 @@ export const DockDash = GObject.registerClass({
             GLib.source_remove(this._showLabelTimeoutId);
             this._showLabelTimeoutId = 0;
         }
+
+        if (this._loginSettleTimeoutId) {
+            GLib.source_remove(this._loginSettleTimeoutId);
+            delete this._loginSettleTimeoutId;
+        }
+    }
+
+    // See LOGIN_PHASE_US. Returns the running apps that may be shown now and
+    // queues a redisplay for the time the next held-back app is due.
+    _filterLoginSettling(running) {
+        const now = GLib.get_monotonic_time();
+        if (now - moduleLoaded > LOGIN_PHASE_US) {
+            delete this._loginFirstSeen;
+            return running;
+        }
+
+        const delayUs = LOGIN_NEW_APP_DELAY_MS * 1000;
+        const firstSeen = this._loginFirstSeen ??= new Map();
+        for (const app of firstSeen.keys()) {
+            if (!running.includes(app))
+                firstSeen.delete(app);
+        }
+
+        let nextDueUs = Infinity;
+        const shown = running.filter(app => {
+            if (!firstSeen.has(app))
+                firstSeen.set(app, now);
+            const dueUs = firstSeen.get(app) + delayUs;
+            if (dueUs <= now)
+                return true;
+            nextDueUs = Math.min(nextDueUs, dueUs);
+            return false;
+        });
+
+        if (nextDueUs !== Infinity && !this._loginSettleTimeoutId) {
+            const ms = Math.ceil((nextDueUs - now) / 1000);
+            this._loginSettleTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                delete this._loginSettleTimeoutId;
+                this._queueRedisplay();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        return shown;
     }
 
 
@@ -485,6 +552,10 @@ export const DockDash = GObject.registerClass({
         if (!app)
             return DND.DragMotionResult.NO_DROP;
 
+        // The search icon stays where it is
+        if (app.isSearch)
+            return DND.DragMotionResult.NO_DROP;
+
         const isCustom = !!app.isCustom;
         // App aus CategoryPanel (hat _d2dInCategoryId gesetzt)
         const inCategoryId = source?._d2dInCategoryId ?? source?._delegate?._d2dInCategoryId;
@@ -526,7 +597,7 @@ export const DockDash = GObject.registerClass({
 
             if (cursor >= start + margin && cursor <= start + size - margin) {
                 const childApp = clean[i].child?._delegate?.app;
-                if (!childApp || childApp === app) break;
+                if (!childApp || childApp === app || childApp.isSearch) break;
                 const childIsCustom = !!childApp.isCustom;
 
                 // Gültige Ziele:
@@ -569,6 +640,13 @@ export const DockDash = GObject.registerClass({
             }
         }
 
+        // Nothing gets in front of the search icon when it is the first one,
+        // nor behind it when it is the last one
+        if (insertPos === 0 && clean[0]?.child?._delegate?.app?.isSearch)
+            insertPos = 1;
+        else if (insertPos === clean.length && clean.at(-1)?.child?._delegate?.app?.isSearch)
+            insertPos = clean.length - 1;
+
         // Suppress placeholder when the item would stay at its current dock-order position.
         if (!inCategoryId) {
             const dockManager = Docking.DockManager.getDefault();
@@ -580,7 +658,7 @@ export const DockDash = GObject.registerClass({
                     let itemsBefore = 0;
                     for (let i = 0; i < insertPos; i++) {
                         const ca = clean[i].child?._delegate?.app;
-                        if (!ca || ca === app || ca._d2dIsTransient) continue;
+                        if (!ca || ca === app || ca._d2dIsTransient || ca.isSearch) continue;
                         itemsBefore++;
                     }
                     if (itemsBefore === currentOrderPos) {
@@ -642,6 +720,9 @@ export const DockDash = GObject.registerClass({
         if (!app)
             return false;
 
+        if (app.isSearch)
+            return false;
+
         const isCustom = !!app.isCustom;
         const inCategoryId = source?._d2dInCategoryId ?? source?._delegate?._d2dInCategoryId;
         const dockManager = Docking.DockManager.getDefault();
@@ -668,7 +749,7 @@ export const DockDash = GObject.registerClass({
             for (const child of allChildren) {
                 if (child === this._dropTargetIcon) break;
                 const ca = child.child?._delegate?.app;
-                if (ca && !ca._d2dIsTransient) dockInsertIdx++;
+                if (ca && !ca._d2dIsTransient && !ca.isSearch) dockInsertIdx++;
             }
             this._dropTargetIcon = null;
             this._clearDragPlaceholder();
@@ -732,7 +813,9 @@ export const DockDash = GObject.registerClass({
                 if (itemId) newDockOrder.push(itemId);
             } else {
                 const childApp = child.child?._delegate?.app;
-                if (!childApp || childApp === app || childApp._d2dIsTransient) continue;
+                if (!childApp || childApp === app || childApp._d2dIsTransient ||
+                    childApp.isSearch)
+                    continue;
                 const itemId = childApp.isCustom
                     ? childApp._categoryData?.id
                     : childApp.get_id?.();
@@ -992,6 +1075,24 @@ export const DockDash = GObject.registerClass({
     /**
      * Return an array with the "proper" appIcons currently in the dash
      */
+    // A .desktop file changed: the shell keeps the Shell.App of a running
+    // app and only swaps its app info, so the icon shown would stay the
+    // old one until the next login
+    _refreshChangedIcons() {
+        this.getAppIcons().forEach(appIcon =>
+            AppIcons.refreshIconIfChanged(appIcon));
+    }
+
+    /**
+     * Makes the icons made from an icon file again, once it changed
+     *
+     * @param {string} path - The path of the icon file
+     */
+    refreshIconsOfFile(path) {
+        this.getAppIcons().forEach(appIcon =>
+            AppIcons.refreshIconIfChanged(appIcon, path));
+    }
+
     getAppIcons() {
         // Only consider children which are "proper"
         // icons (i.e. ignoring drag placeholders) and which are not
@@ -1173,7 +1274,13 @@ export const DockDash = GObject.registerClass({
         for (const catId of categorizedAppIds)
             delete favorites[catId];
 
-        let running = this._appSystem.get_running();
+        let running = this._filterLoginSettling(this._appSystem.get_running());
+        // Drop apps whose windows are all helper windows that must stay
+        // hidden (see Utils.isHiddenWindow), e.g. Wine's "OpenGL Renderer"
+        running = running.filter(app => {
+            const windows = app.get_windows();
+            return !windows.length || !windows.every(w => Utils.isHiddenWindow(w));
+        });
 
         this._scrollView.set({
             xAlign: Clutter.ActorAlign.FILL,
@@ -1209,6 +1316,12 @@ export const DockDash = GObject.registerClass({
         const newApps = [];
 
         const {showFavorites} = settings;
+
+        // ── Phase 0: the search icon, always the first or the last one ───
+        const searchApp = dockManager.searchIcon?.getApp();
+        const searchAtEnd = settings.searchPosition === 'end';
+        if (searchApp && !searchAtEnd)
+            newApps.push(searchApp);
 
         // ── Phase 1+2: Favoriten + Category Icons nach dock-order ────────
         // dock-order ist die einzige Autoritätsquelle für die persistente Reihenfolge.
@@ -1299,6 +1412,9 @@ export const DockDash = GObject.registerClass({
             if (!newApps.includes(app))
                 newApps.push(app);
         }
+
+        if (searchApp && searchAtEnd)
+            newApps.push(searchApp);
 
         // Temporary remove the separator so that we don't compute to position icons
         const oldSeparatorPos = this._box.get_children().indexOf(this._separator);
@@ -1452,17 +1568,6 @@ export const DockDash = GObject.registerClass({
 
         addedItems.forEach(({item}) => item.show(animate));
 
-        // ── Category Icons: sourceActor für Panel-Positionierung aktualisieren ──
-        for (const ci of dockManager.categoryIcons) {
-            const categoryApp = ci.getApp();
-            const categoryChild = this._box.get_children().find(actor =>
-                !removedActors.includes(actor) &&
-                actor.child?._delegate?.app === categoryApp);
-            if (categoryChild)
-                ci._sourceActor = categoryChild; // Container, nicht child
-        }
-        // ───────────────────────────────────────────────────────────────────
-
         // This will update the size, and the corresponding number for each icon
         this._updateNumberOverlay();
 
@@ -1473,7 +1578,10 @@ export const DockDash = GObject.registerClass({
         const appIcons = this.getAppIcons();
         let counter = 1;
         appIcons.forEach(icon => {
-            if (counter < 10) {
+            if (icon.app?.isSearch) {
+                // Not reachable by the hotkeys, see activateApp()
+                icon.setNumberOverlay(-1);
+            } else if (counter < 10) {
                 icon.setNumberOverlay(counter);
                 counter++;
             } else if (counter === 10) {
